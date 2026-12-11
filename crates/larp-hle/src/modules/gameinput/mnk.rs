@@ -1828,6 +1828,17 @@ pub(crate) fn window_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: 
                         }
                         tracing::info!(unlocked, "mouse and keyboard: cursor lock toggled (F6)");
                     }
+                    0x7A /* VK_F11 */ if larp_gpu::dlssnr::ready() => {
+                        // DLSS 5 (only once it is loaded): F11 toggles it live, Ctrl+F11 the 50% split compare.
+                        // SAFETY: plain Win32 key-state query.
+                        let ctrl = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x11) } < 0;
+                        if ctrl {
+                            let split = larp_gpu::dlssnr::cycle_split();
+                            tracing::info!(split, "mouse and keyboard: DLSS 5 split compare (Ctrl+F11)");
+                        } else {
+                            let _ = larp_gpu::dlssnr::toggle();
+                        }
+                    }
                     0x77 /* VK_F8 */ if crate::vehicle::auto_center_hook_active() => {
                         let next = crate::vehicle::cycle_auto_center();
                         let _ = set_vehicle_auto_center_mode(next);
