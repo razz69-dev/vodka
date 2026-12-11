@@ -14745,8 +14745,9 @@ impl Host {
         // The names the larp code uses: the picture size, and a whole-picture copy.
         let own = (size[0], size[1]);
         let whole = true;
-        // Streamline frame generation presents inside crate::dlssfg::present in vodka.
-        let streamline = false;
+        // DLSS 5 reads a clone (sharing the textures) of the frame's depth and motion
+        // vectors before vodka's frame generation takes them in crate::dlssfg::present.
+        let nr_early = if !read_now && crate::dlssnr::active() { crate::dlssfg::submitted_inputs_for_nr(true) } else { None };
         let xefg = crate::xefg::presents();
         let dlssfg_t0 = std::time::Instant::now();
         let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, hudless.clone());
@@ -14762,7 +14763,7 @@ impl Host {
         // inputs at `before_present`, so when it is live NR peeks them (a clone
         // that shares the depth and motion-vector textures) instead of taking.
         let nr_wanted = !read_now && crate::dlssnr::active();
-        let nr_inputs = if nr_wanted { crate::dlssfg::submitted_inputs_for_nr(streamline) } else { None };
+        let nr_inputs = if nr_wanted { crate::dlssfg::submitted_inputs_for_nr(false).or(nr_early) } else { None };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
