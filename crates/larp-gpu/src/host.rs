@@ -9842,6 +9842,11 @@ impl Host {
         Ok(())
     }
 
+    pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
+        // SAFETY: plain query on our live direct graphics queue.
+        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency() }.ok()
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -13746,7 +13751,7 @@ impl Host {
 
 /// The swap chain formats a presented texture can be copied into: its own
 /// family's.
-fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     Some(match format.0 {
         27..=32 => DXGI_FORMAT_R8G8B8A8_UNORM,
         87 | 90 | 91 => DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -13829,6 +13834,8 @@ struct Presenter {
     /// present in the air, and the submission it last flew as (it is used
     /// again once that one has finished).
     ahead: Vec<(HostList, u64)>,
+    /// Standalone DLSS 5 features/surfaces kept alive until `FINISHED` passes their flight.
+    retiring_nr: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     hwnd: HWND,
     meter: Meter,
 }
@@ -14429,6 +14436,7 @@ impl Host {
             // releases the old back buffers (`self.presenter` is locked).
             invalidate_target_views();
             crate::dlssfg::before_resize();
+            p.retiring_nr.clear();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -14470,11 +14478,27 @@ impl Host {
         // generates before it, unless the frame is read back at once.
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
+        // DLSS 5 (crate::dlssnr): vodka has no capture of the picture without the
+        // interface (crate::hudless in larp), so NR reads the shown picture.
+        let hudless: Option<ID3D12Resource> = None;
+        // The names the larp code uses: the picture size, and a whole-picture copy.
+        let own = (size[0], size[1]);
+        let whole = true;
+        // Streamline frame generation presents inside crate::dlssfg::present in vodka.
+        let streamline = false;
         let xefg = crate::xefg::presents();
-        if !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now) {
+        if !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now, hudless.clone()) {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // DLSS 5 Neural Rendering applies to the frame's colour here whether or
+        // not frame generation is live: with it off larp presents the frame
+        // itself, with Streamline on the enhanced colour is the back buffer
+        // Streamline generates its frames from. Streamline takes the submitted
+        // inputs at `before_present`, so when it is live NR peeks them (a clone
+        // that shares the depth and motion-vector textures) instead of taking.
+        let nr_wanted = !read_now && crate::dlssnr::active();
+        let nr_inputs = if nr_wanted { crate::dlssfg::submitted_inputs_for_nr(streamline) } else { None };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -14485,8 +14509,9 @@ impl Host {
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
+            let finished = FINISHED.load(Ordering::Acquire);
+            p.retiring_nr.retain(|(flown, _)| *flown > finished);
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -14507,13 +14532,60 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+            let reads = if whole && !nr_wanted {
+                crate::barriers::ACCESS_COPY_SOURCE
+            } else {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            };
+            let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            let mut nr_source: Option<ID3D12Resource> = None;
+            let mut nr_keep: Option<Box<dyn std::any::Any + Send>> = None;
+            if nr_wanted {
+                let guides = nr_inputs.as_ref().map(|inp| crate::dlssnr::Guides {
+                    depth: &inp.copies.depth,
+                    vectors: &inp.copies.vectors,
+                    render: inp.render,
+                    vectors_size: inp.vectors_size,
+                    vectors_scale: inp.vectors_scale,
+                    depth_inverted: inp.depth_inverted,
+                    reset: inp.reset,
+                });
+                let nr_hudless = if over.is_empty() { hudless.as_ref() } else { None };
+                if let Some(h) = nr_hudless {
+                    list.ResourceBarrier(&[transition(
+                        h,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                let (bare_in, with_hud_in) = match nr_hudless {
+                    Some(h) => (h, Some(texture)),
+                    None => (texture, None),
+                };
+                if let Some(applied) =
+                    crate::dlssnr::apply(self, list, [own.0, own.1], format, bare_in, with_hud_in, guides.as_ref())
+                {
+                    nr_source = Some(applied.with_hud.unwrap_or(applied.bare));
+                    nr_keep = Some(Box::new((
+                        applied.keep_alive,
+                        nr_inputs.as_ref().map(|i| i.copies.clone()),
+                        hudless.clone(),
+                    )));
+                }
+                if let Some(h) = nr_hudless {
+                    list.ResourceBarrier(&[transition(
+                        h,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+            }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !over.is_empty();
@@ -14523,7 +14595,21 @@ impl Host {
                 *state = next;
             };
             to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-            list.CopyResource(&back, texture);
+            if let Some(ref src) = nr_source {
+                list.ResourceBarrier(&[transition(
+                    src,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyResource(&back, src);
+                list.ResourceBarrier(&[transition(
+                    src,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            } else {
+                list.CopyResource(&back, texture);
+            }
             if xefg {
                 if let Some(inputs) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
                     copy.hold(Box::new(inputs));
@@ -14583,6 +14669,11 @@ impl Host {
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
+            }
+            if let Some(keep) = nr_keep
+                && flown != 0
+            {
+                p.retiring_nr.push((flown, keep));
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -14743,6 +14834,7 @@ impl Host {
                 format,
                 copy,
                 ahead: Vec::new(),
+                retiring_nr: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
             })
