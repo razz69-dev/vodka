@@ -492,24 +492,28 @@ pub(crate) struct Dispatched {
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
 /// a list holds a share until the list has run.
-struct InputCopies {
-    depth: ID3D12Resource,
-    vectors: ID3D12Resource,
+pub(crate) struct InputCopies {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
     made_for: [D3D12_RESOURCE_DESC; 2],
 }
 
-/// A frame's inputs, from its dispatch to its present.
-struct Inputs {
-    copies: Arc<InputCopies>,
-    render: [u32; 2],
+/// A frame's inputs, from its dispatch to its present. Cloning one shares the
+/// depth and motion-vector textures (an `Arc`), so Neural Rendering's read
+/// ([`submitted_inputs_for_nr`]) and Streamline's take ([`for_streamline`]) read
+/// the same copies.
+#[derive(Clone)]
+pub(crate) struct Inputs {
+    pub(crate) copies: Arc<InputCopies>,
+    pub(crate) render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
-    vectors_size: [u32; 2],
-    vectors_scale: [f32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
     jitter: [f32; 2],
-    reset: bool,
+    pub(crate) reset: bool,
     planes: [f32; 2],
     fov: f32,
-    depth_inverted: bool,
+    pub(crate) depth_inverted: bool,
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
@@ -539,6 +543,34 @@ fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> 
         }
     }
     idle.map(CopySlot::Replace).or_else(|| (pool.len() < COPY_SLOTS).then_some(CopySlot::New))
+}
+
+/// The most recently submitted upscaler inputs, for DLSS 5 Neural Rendering
+/// at the present: with Streamline's frame generation live a clone, left for
+/// Streamline to take this present ([`for_streamline`]; the clone shares the
+/// depth and motion-vector textures, so both read the same copies), else
+/// taken.
+pub(crate) fn submitted_inputs_for_nr(streamline: bool) -> Option<Inputs> {
+    read_for_nr(&mut held(&SUBMITTED), streamline)
+}
+
+/// [`submitted_inputs_for_nr`] on `slot`.
+fn read_for_nr<T: Clone>(slot: &mut Option<T>, streamline: bool) -> Option<T> {
+    if streamline { slot.clone() } else { slot.take() }
+}
+
+#[cfg(test)]
+#[test]
+fn neural_rendering_leaves_the_inputs_for_streamline() {
+    // Streamline live: NR reads them, and Streamline's take still finds them
+    // (taking them here left its frame generation without inputs).
+    let mut slot = Some("frame 1");
+    assert_eq!(read_for_nr(&mut slot, true), Some("frame 1"));
+    assert_eq!(slot.take(), Some("frame 1"));
+    // larp presents the frame itself: NR takes them, as before.
+    let mut slot = Some("frame 2");
+    assert_eq!(read_for_nr(&mut slot, false), Some("frame 2"));
+    assert_eq!(slot, None);
 }
 
 /// Inputs by title list until submission, or `None` for a dispatch whose
@@ -575,7 +607,7 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
 }
 
 /// A texture of ours like `desc`, in `state`.
-fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
     let host = crate::host::host()?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
@@ -640,7 +672,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() {
+    if generated_each() == 0 && !crate::xefg::presents() && !crate::framewarp::wants_inputs() && !crate::dlssnr::active() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1359,6 +1391,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    hudless: Option<ID3D12Resource>,
 ) -> bool {
     if crate::xefg::presents() {
         // Intel's swap chain generates (`crate::xefg`): one generator at a time.
@@ -1476,6 +1509,10 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    // The colour without the interface is only wanted where the interface is no
+    // plane of the present ([`crate::hudless`]).
+    let hudless = if over.is_empty() { hudless } else { None };
+    let mut nr_keep_alive: Option<Box<dyn std::any::Any + Send>> = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1506,6 +1543,50 @@ pub(crate) fn present(
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             )]);
+            // The colour without the interface (ours, a copy's destination at rest).
+            if let Some(hudless) = &hudless {
+                list.ResourceBarrier(&[transition(
+                    hudless,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )]);
+            }
+            // Optional DLSS 5 Neural Rendering pass: runs once per real frame on
+            // the pre-HUD SDR picture BEFORE frame generation, so both real and
+            // interpolated frames inherit neural lighting/detail with crisp HUD.
+            let mut nr_hudless: Option<ID3D12Resource> = None;
+            if crate::dlssnr::active() {
+                let guides = crate::dlssnr::Guides {
+                    depth: &inputs.copies.depth,
+                    vectors: &inputs.copies.vectors,
+                    render: inputs.render,
+                    vectors_size: inputs.vectors_size,
+                    vectors_scale: inputs.vectors_scale,
+                    depth_inverted: inputs.depth_inverted,
+                    reset,
+                };
+                let (bare_in, with_hud_in) = match &hudless {
+                    Some(h) => (h, Some(&pictures.kept)),
+                    None => (&pictures.kept, None),
+                };
+                if let Some(applied) = crate::dlssnr::apply(host, list, size, format, bare_in, with_hud_in, Some(&guides)) {
+                    let enhanced_kept = applied.with_hud.as_ref().unwrap_or(&applied.bare);
+                    list.ResourceBarrier(&[
+                        transition(enhanced_kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                    ]);
+                    list.CopyResource(&pictures.kept, enhanced_kept);
+                    list.ResourceBarrier(&[
+                        transition(enhanced_kept, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    ]);
+                    if hudless.is_some() {
+                        nr_hudless = Some(applied.bare);
+                    }
+                    nr_keep_alive = Some(applied.keep_alive);
+                }
+            }
+            let fg_hudless = nr_hudless.as_ref().or(hudless.as_ref());
             if let Some(feature) = &feature {
                 let to_write: Vec<_> = pictures
                     .generated
@@ -1513,6 +1594,7 @@ pub(crate) fn present(
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
+                let _ = fg_hudless; // vodka FSR frame generation takes no interface-free picture
                 let [right, up, forward, position] = view.axes();
                 let frame = crate::fsrfg::Frame {
                     swap_chain,
@@ -1542,11 +1624,18 @@ pub(crate) fn present(
                     .collect();
                 list.ResourceBarrier(&to_show);
             }
+            if let Some(hudless) = &hudless {
+                list.ResourceBarrier(&[transition(
+                    hudless,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), nr_keep_alive)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2018,6 +2107,7 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    crate::dlssnr::before_resize();
 }
 
 /// The thread that shows the pictures that wait, each at its time.
