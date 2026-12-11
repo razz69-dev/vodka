@@ -586,6 +586,7 @@ impl Map {
 
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
+    pub(crate) capability: GetParams,
     pub(crate) allocate: GetParams,
     pub(crate) destroy: DestroyParams,
     pub(crate) create: CreateFeature,
@@ -604,6 +605,7 @@ unsafe impl Sync for Ngx {}
 
 static NGX: OnceLock<Ngx> = OnceLock::new();
 
+/// NGX, once [`prepare`] made it ready.
 pub(crate) fn ngx() -> Option<&'static Ngx> {
     NGX.get()
 }
@@ -695,6 +697,44 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
         Some(f) => Ok(f as usize),
         None => Err(format!("the NGX core has no {}", name.to_string_lossy())),
     }
+}
+
+/// The model folder (`LARP_DLSS_PATH`), or `dlss\` beside `larp.exe` if present:
+/// NGX looks for its models there after the program's own folder.
+pub(crate) fn model_folder() -> Option<String> {
+    folder_of(std::env::var("LARP_DLSS_PATH").ok()).or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("dlss")))
+            .filter(|d| d.is_dir())
+            .map(|d| d.display().to_string())
+    })
+}
+
+/// The DLSS 5 neural-rendering DLL's folder (`LARP_DLSS_NR_PATH`). Added to
+/// NGX's `FeatureCommonInfo` search paths so the driver's NGX finds
+/// `nvngx_dlssnr.dll` there and reports `DLSSNR.Available == 1`, which lets the
+/// official-NGX backend (`Runtime::OfficialNgx`) create Feature 18 on RTX 50.
+/// Without this, NGX searches only the DLSS model folder, never sees the NR
+/// snippet, and the official path reports the feature unavailable.
+pub(crate) fn nr_model_folder() -> Option<String> {
+    folder_of(std::env::var("LARP_DLSS_NR_PATH").ok())
+}
+
+/// The folder a variable of the value `value` names: none where it is not
+/// set, empty or blank.
+fn folder_of(value: Option<String>) -> Option<String> {
+    value.filter(|folder| !folder.trim().is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn a_variable_that_is_unset_empty_or_blank_names_no_folder() {
+    for value in [None, Some(""), Some("  "), Some("\t")] {
+        assert_eq!(folder_of(value.map(str::to_owned)), None, "{value:?}");
+    }
+    let named = Some(r"C:\Larp\bin\dlss".to_owned());
+    assert_eq!(folder_of(named.clone()), named);
 }
 
 /// NGX's own log lines (`LARP_DLSS_LOG=1`).
@@ -805,13 +845,15 @@ pub fn prepare() -> Result<String, String> {
             std::mem::transmute::<usize, ReleaseFeature>(release),
         )
     };
-    // The model's folder (plus any Reflex 2 latewarp folder), searched after the program's own.
-    let model = std::env::var("LARP_DLSS_PATH").ok().filter(|p| !p.trim().is_empty());
+    // The model's folder (or `dlss\` beside the program), the DLSS 5 neural-rendering
+    // DLL's folder (so NGX finds the NR snippet and can create Feature 18 on RTX 50),
+    // and any Reflex 2 latewarp folder, searched after the program's own.
+    let model = model_folder();
+    let nr = nr_model_folder();
     let mut search_dirs: Vec<String> = Vec::new();
-    if let Some(ref p) = model {
-        search_dirs.push(p.clone());
-    }
     for extra in [
+        model.clone(),
+        nr.clone(),
         std::env::var("LARP_LATEWARP_PATH").ok(),
         std::env::var("LARP_STREAMLINE_DIR").ok(),
         crate::framewarp::latewarp_search_dir(),
@@ -889,6 +931,7 @@ pub fn prepare() -> Result<String, String> {
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx {
+        capability: get_capability,
         allocate,
         destroy,
         create,
