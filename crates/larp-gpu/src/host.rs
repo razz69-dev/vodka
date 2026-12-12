@@ -14997,12 +14997,6 @@ impl Host {
         }
     }
 
-    /// Graphics queue timestamp frequency in Hz for GPU timing passes (`framewarp`).
-    pub(crate) fn graphics_timestamp_frequency(&self) -> Option<u64> {
-        // SAFETY: live graphics command queue.
-        unsafe { self.queues[crate::queues::GRAPHICS].GetTimestampFrequency().ok() }.filter(|&f| f > 0)
-    }
-
     fn presenter(
         &self,
         width: u32,
