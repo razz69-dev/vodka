@@ -2086,7 +2086,11 @@ fn streamline_frame(
     // leaves the interface and the panel out of what it moves.
     // Streamline only reads the HUD-less tag. A render target can also
     // receive CopyResource, so native and stretched frames share one slot.
-    let hudless: Option<ID3D12Resource> = if size == window && !compact_fg() {
+    // DLSS 5 replaces the shown picture after this point, so a HUD-free copy
+    // taken here would no longer match it: while DLSS 5 is on, DLSS-G gets none.
+    let hudless: Option<ID3D12Resource> = if crate::dlssnr::active() {
+        None
+    } else if size == window && !compact_fg() {
         p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
     } else {
         sl_stretched(p, window, format)
