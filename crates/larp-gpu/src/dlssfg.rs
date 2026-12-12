@@ -2026,7 +2026,11 @@ fn streamline_frame(
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
-    let hudless: Option<ID3D12Resource> = if size == window {
+    // DLSS 5 replaces the shown picture after this point, so a HUD-free copy
+    // taken here would no longer match it: while DLSS 5 is on, DLSS-G gets none.
+    let hudless: Option<ID3D12Resource> = if crate::dlssnr::active() {
+        None
+    } else if size == window {
         p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
     } else {
         sl_stretched(p, window, format)
