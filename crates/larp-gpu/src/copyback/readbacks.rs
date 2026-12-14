@@ -537,7 +537,15 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+        let mut seen = std::collections::HashSet::with_capacity(copies.len());
+        let uav: Vec<D3D12_RESOURCE_BARRIER> = copies
+            .iter()
+            .filter(|c| seen.insert(windows::core::Interface::as_raw(&c.shadow.buffer) as usize))
+            .map(|c| crate::host::uav_barrier_for(&c.shadow.buffer))
+            .collect();
+        if !uav.is_empty() {
+            list.ResourceBarrier(&uav);
+        }
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);

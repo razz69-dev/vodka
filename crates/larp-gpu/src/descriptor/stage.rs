@@ -168,6 +168,10 @@ struct Heap {
     /// Held for its slots.
     _heap: ID3D12DescriptorHeap,
     cpu: usize,
+    /// Optional CPU-only shadow heap mirroring the staged region so bundle
+    /// copies read cacheable RAM instead of write-combined GPU heap memory.
+    _shadow_heap: Option<ID3D12DescriptorHeap>,
+    shadow_cpu: usize,
     step: usize,
     /// The heap's slot of staging slot 0 (the region's first slot in the
     /// shader-visible view heap), and how many staging slots there are.
@@ -206,6 +210,8 @@ static REGION: Apart<OnceLock<Heap>> = Apart(OnceLock::new());
 pub(crate) fn use_region(
     heap: &ID3D12DescriptorHeap,
     cpu: usize,
+    shadow_heap: Option<&ID3D12DescriptorHeap>,
+    shadow_cpu: usize,
     step: u32,
     base: u32,
     slots: u32,
@@ -214,6 +220,12 @@ pub(crate) fn use_region(
     let made = REGION.set(Heap {
         _heap: heap.clone(),
         cpu: cpu + base as usize * step as usize,
+        _shadow_heap: shadow_heap.cloned(),
+        shadow_cpu: if shadow_cpu != 0 {
+            shadow_cpu + base as usize * step as usize
+        } else {
+            0
+        },
         step: step as usize,
         next: Apart(AtomicU32::new(0)),
         shifts,
@@ -248,6 +260,25 @@ pub(crate) fn numbered(index: u32) -> Option<usize> {
 /// Where staging slot `slot` is.
 fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
     D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.cpu + slot as usize * heap.step }
+}
+
+#[inline]
+fn write_cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    if heap.shadow_cpu != 0 {
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.shadow_cpu + slot as usize * heap.step }
+    } else {
+        cpu(heap, slot)
+    }
+}
+
+#[inline]
+fn publish(heap: &Heap, slot: u32) {
+    if heap.shadow_cpu != 0 {
+        super::host::publish_view_descriptor(
+            cpu(heap, slot),
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: heap.shadow_cpu + slot as usize * heap.step },
+        );
+    }
 }
 
 /// A host view in a staging slot, with the host resource it shows. Its
@@ -983,10 +1014,10 @@ impl Drop for Kept {
         if let Some(resource) = &self.staged.resource
             && let Some(heap) = heap()
         {
-            // Staged::drop publishes the slot to other threads and retires the resource.
-            // Replace the descriptor while we still own both.
-            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
+            let shape = super::host::null_for_retired(&self.view, write_cpu(heap, self.staged.slot), resource);
+            publish(heap, self.staged.slot);
             super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
+            super::host::write_slot_shape(heap.shifts.as_deref(), self.staged.index, shape);
         }
     }
 }
@@ -1610,6 +1641,7 @@ pub(crate) enum Got {
 /// list ends. Nothing is taken for the list: no lock of what is found, no
 /// reference count.
 pub(crate) fn take(r: &Record, live: &Live) -> Got {
+    let _stage = crate::critical::stage(crate::critical::Stage::Descriptor);
     debug_assert!(live.serial() != 0, "a staged view taken for a list not live");
     match r.generation >> KIND_SHIFT {
         0 => take_kept(r.i, r.generation),
@@ -2020,7 +2052,7 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         count(N::Direct);
         return Err(Got::Direct(view));
     };
-    let at = cpu(heap, slot);
+    let at = write_cpu(heap, slot);
     // Before the making: a change it does not see comes after.
     let stamp = SEQ.load(SeqCst);
     let null = of_nothing(&view);
@@ -2041,8 +2073,10 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
     // host copy (avoids a duplicate `shadow::found` table lookup).
     let made = super::host::make_resolved(&view, at, if buffer { range } else { None });
     let (resource, resolved) = match staged_upload(slot, made, |slot| with_mine(|m| m.slots.push(slot)))? {
-        Some((resource, shift, resolved)) => {
+        Some((resource, shift, shape, resolved)) => {
+            publish(heap, slot);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+            super::host::write_slot_shape(heap.shifts.as_deref(), heap.base + slot, shape);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
@@ -2052,8 +2086,10 @@ fn make_kept(view: View, key: u64) -> Result<(Arc<Kept>, u64), Got> {
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
-            super::host::null_for(&view, at);
+            let shape = super::host::null_for(&view, at);
+            publish(heap, slot);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
+            super::host::write_slot_shape(heap.shifts.as_deref(), heap.base + slot, shape);
             (None, None)
         }
         None => {
@@ -2274,13 +2310,15 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let made = super::host::make_resolved(&view, cpu(heap, slot), Some(range));
-        let Some((resource, shift, resolved)) = staged_upload(slot, made, |slot| self.slots.push(slot))? else {
+        let made = super::host::make_resolved(&view, write_cpu(heap, slot), Some(range));
+        let Some((resource, shift, shape, resolved)) = staged_upload(slot, made, |slot| self.slots.push(slot))? else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
+        publish(heap, slot);
         super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+        super::host::write_slot_shape(heap.shifts.as_deref(), heap.base + slot, shape);
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
@@ -2413,13 +2451,21 @@ pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
-    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
+    let striped = crate::cut_batch();
+    let interval = if striped { 1 } else { SWEEP_FRAMES };
+    if frame < last + interval || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
+    // Round robin by actual sweep (the frame counter can skip during
+    // a load). Preserve the idle test, entry locks and retirement tags.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let stripe = NEXT.fetch_add(1, Relaxed) % SWEEP_FRAMES;
+    let visit = |i: usize| !striped || i as u64 % SWEEP_FRAMES == stripe;
     let now = frame + 1;
     let mut ended: Vec<Ended> = Vec::new();
     for (table, ranged, let_go) in [(&TABLE, &RANGED, N::LetGo), (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced)] {
         for (p, page) in table.0.iter().enumerate() {
+            if !visit(p) { continue; }
             let Some(page) = page.get() else { continue };
             if page.live.load(Acquire) == 0 {
                 continue;
@@ -2462,7 +2508,8 @@ pub(crate) fn sweep() {
             }
         }
     }
-    for shared in &SHARED {
+    for (i, shared) in SHARED.iter().enumerate() {
+        if !visit(i) { continue; }
         // (Retired and let go after the locks.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
@@ -2489,6 +2536,7 @@ pub(crate) fn sweep() {
         drop(unindexed);
     }
     retire_all(ended);
+    if striped && stripe != 0 { return; }
     // Threads that make views of per-frame memory no more: their sets end.
     let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for mine in mines {

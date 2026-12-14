@@ -1214,7 +1214,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::copy_buffers_before(list, &from.buffer, Some(&to.buffer));
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
@@ -1240,7 +1240,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    crate::barriers::copy_buffers_after(list, Some(&from.buffer), &to.buffer);
     true
 }
 
@@ -1527,7 +1527,7 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    crate::barriers::copy_buffers_before(list, &shadow.buffer, None);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
         return Some((shadow.buffer.clone(), at));
     }
@@ -1815,6 +1815,29 @@ pub(crate) struct Rect {
     bottom: i32,
 }
 
+// Preserve view selection, format and clear data. Only normalize an
+// exact full rectangle when the resource has just one possible mip.
+fn whole_clear<'a>(
+    texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    rects: Option<&'a [windows::Win32::Foundation::RECT]>,
+) -> Option<&'a [windows::Win32::Foundation::RECT]> {
+    let Some([r]) = rects else { return rects };
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if r.left != 0 || r.top != 0 || r.right <= 0 || r.bottom <= 0
+        || !*ON.get_or_init(|| std::env::var("LARP_FULL_VIEW_CLEAR").is_ok_and(|v| v == "1"))
+    {
+        return rects;
+    }
+    // SAFETY: the clear holds a live resource.
+    let d = unsafe { texture.GetDesc() };
+    if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.MipLevels == 1 && d.Width == r.right as u64 && d.Height == r.bottom as u32
+    {
+        return None;
+    }
+    rects
+}
+
 extern "system" fn clear_rtv(
     this: This,
     handle: u64,
@@ -1859,7 +1882,7 @@ extern "system" fn clear_rtv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
-        list.list.ClearRenderTargetView(rtv, color, rects);
+        list.list.ClearRenderTargetView(rtv, color, whole_clear(texture, rects));
     }
 }
 
@@ -1914,7 +1937,7 @@ extern "system" fn clear_dsv(
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, whole_clear(texture, rects))
     };
 }
 

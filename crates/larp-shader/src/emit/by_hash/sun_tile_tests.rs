@@ -10,16 +10,11 @@ const FNV: u64 = 0x7c6d_ae8c_1b0c_607b;
 const EDITS: [(usize, u32); 2] = [(0x1330, 0x8709_8F14), (0x1354, 0x98AE_0809)];
 
 #[test]
-fn only_an_explicit_one_enables_the_matching_program() {
-    assert!(sun_tile_requested(Some("1")));
-    for value in [
-        None,
-        Some(""),
-        Some("0"),
-        Some("true"),
-        Some("on"),
-        Some(" 1 "),
-    ] {
+fn sun_tile_pack_is_on_by_default_and_disabled_only_explicitly() {
+    for value in [None, Some(""), Some("1"), Some("true"), Some("on"), Some(" 1 ")] {
+        assert!(sun_tile_requested(value));
+    }
+    for value in [Some("0"), Some("off"), Some("OFF"), Some(" false ")] {
         assert!(!sun_tile_requested(value));
     }
     for (len, fnv, enabled) in [
@@ -65,7 +60,7 @@ fn both_edits_are_keyed_in_order_without_lds_or_unrelated_changes() {
     assert_eq!(lds_rule(LEN, FNV), None);
 
     // Check the actual process setting used by both postfx and the shader cache.
-    let enabled = std::env::var("LARP_SUN_TILE_PACK").ok().as_deref() == Some("1");
+    let enabled = sun_tile_requested(std::env::var("LARP_SUN_TILE_PACK").ok().as_deref());
     assert_eq!(
         code_rules_for(LEN, FNV).count(),
         if enabled { 2 } else { 0 }

@@ -1,5 +1,5 @@
 /* ============================================================================
- * LARP Launcher — Monochrome Design Token System
+ * Whiskey Launcher — Bourbon Design Token System
  * ----------------------------------------------------------------------------
  * Edit any block below (or use the in-app Palette Studio) to re-skin the
  * entire desktop launcher. Every surface, border, ink, control, and status
@@ -25,20 +25,20 @@
 :root,
 :root[data-theme="ember"] {
   color-scheme: dark;
-  --bg: #0c0b0a;
-  --bg-elevated: #141210;
-  --surface: #1c1917;
-  --surface-hover: #26221f;
-  --border: #2a2522;
-  --border-strong: #433b35;
-  --fg: #f5f2ee;
-  --fg-muted: #a89f96;
-  --fg-subtle: #736a62;
-  --accent: #f97316;
-  --accent-fg: #140900;
-  --ok: #4ade80;
-  --warn: #fbbf24;
-  --danger: #f87171;
+  --bg: #160f0b;
+  --bg-elevated: #211711;
+  --surface: #302219;
+  --surface-hover: #402d20;
+  --border: #493323;
+  --border-strong: #765237;
+  --fg: #fff1d9;
+  --fg-muted: #d0b89c;
+  --fg-subtle: #ab9075;
+  --accent: #f2ae50;
+  --accent-fg: #251304;
+  --ok: #8ed5a2;
+  --warn: #ffd37a;
+  --danger: #ff8978;
 }
 
 :root[data-theme="obsidian"] {

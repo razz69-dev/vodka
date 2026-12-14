@@ -90,7 +90,7 @@ const PACKAGES: &[Package] = &[
                 "66844F10251CC1C10619ED5D8E4E3224F564900EE6D69BA87D63DE782ADDAE40",
             ),
             Member::new(
-                "sdl3-license.txt",
+                "LICENSE.txt",
                 "LICENSE.txt",
                 "1c040b8271b37e5076359f8fd54240e371114112924d2df81ef87c7d6a1dfdfd",
             ),
@@ -113,7 +113,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss-rr",
         title: "NVIDIA DLSS Ray Reconstruction 310.9.16",
-        detail: "Reduces noise in reflections and lighting on RTX cards.",
+        detail: "DLSS Ray Reconstruction denoiser (nvngx_dlssd.dll) for GeForce RTX.",
         folder: "dlss",
         source: Source::Files {
             base: "https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689/lib/Windows_x86_64/rel",
@@ -127,14 +127,14 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "dlss-int8",
         title: "DLSS INT8 Accelerator 0.4.3-bugfix2",
-        detail: "Speeds up DLSS on RTX 20 and 30 series cards.",
+        detail: "Hardware INT8 Tensor Core acceleration for DLSS SR & Ray Reconstruction on GeForce RTX 20/30 (sdli1995/dlssg_for_sm86).",
         folder: "dlss-int8",
         source: Source::Archive {
             url: "https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.3-bugfix2/dlssg-release-0.4.3-bugfix2-x64.zip",
             pin: Some("032735c063d372d52961ca4583d449fa2f800be74d5d6373da3ee9b574bc0860"),
         },
         members: &[
-            // Use a private name so Windows only loads the DLL when VODKA requests it.
+            // Use a private name so Windows only loads the DLL when Whiskey requests it.
             Member::new(
                 "dlssg_sm86.dll",
                 "version.dll",
@@ -185,7 +185,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "fsr",
         title: "AMD FidelityFX 2.4.0",
-        detail: "FSR upscaling and 2× frame generation.",
+        detail: "FSR upscaling and universal 2× frame generation for any Direct3D 12 GPU.",
         folder: "fsr",
         source: Source::Files {
             base: "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin",
@@ -211,7 +211,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "xess",
         title: "Intel XeSS 3.0.2",
-        detail: "XeSS upscaling and frame generation.",
+        detail: "XeSS Super Resolution and Frame Generation + XeLL (2× on NVIDIA/AMD, 2×–4× on Intel Arc).",
         folder: "xess",
         source: Source::Archive {
             url: "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",
@@ -243,7 +243,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "streamline",
         title: "NVIDIA Streamline 2.14.16",
-        detail: "DLSS frame generation and NVIDIA Reflex.",
+        detail: "Native DLSS frame generation and Reflex (RTX 40/50 native; RTX 20/30 with MFG-Unlocker).",
         folder: "streamline",
         source: Source::Archive {
             url: "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
@@ -286,7 +286,7 @@ const PACKAGES: &[Package] = &[
     Package {
         id: "mfg",
         title: "Universal MFG-Unlocker 1.7.3",
-        detail: "Enables DLSS frame generation on RTX 20, 30 and 40 series cards.",
+        detail: "Unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 series (dashdogy/MFG-Unlocker).",
         folder: "mfg",
         source: Source::Archive {
             url: "https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip",
@@ -413,37 +413,6 @@ pub fn list(root: Option<&Path>) -> Vec<Status> {
         .collect()
 }
 
-// reqwest's outer display often contains only the URL. Classify the causes
-// without sending network details or URL parameters to the UI (#819).
-fn transfer_problem(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut cause = Some(error);
-    let mut connection = false;
-    while let Some(err) = cause {
-        if let Some(request) = err.downcast_ref::<reqwest::Error>() {
-            if let Some(code) = request.status() {
-                return format!("HTTP error {}.", code.as_u16());
-            }
-            if request.is_timeout() {
-                return "Connection timed out.".into();
-            }
-            connection |= request.is_connect();
-        } else {
-            let text = err.to_string().to_ascii_lowercase();
-            if text.contains("certificate") || text.contains("unknownissuer") {
-                return "Certificate verification failed.".into();
-            }
-            if text.contains("dns") || text.contains("failed to lookup address") {
-                return "DNS lookup failed.".into();
-            }
-            if err.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut) {
-                return "Connection timed out.".into();
-            }
-        }
-        cause = err.source();
-    }
-    if connection { "Connection failed." } else { "Network request failed." }.into()
-}
-
 fn download(
     app: &AppHandle,
     client: &Client,
@@ -452,14 +421,12 @@ fn download(
     url: &str,
     name: &str,
 ) -> Result<NamedTempFile> {
-    let problem = |error: &(dyn std::error::Error + 'static)| {
-        anyhow::anyhow!("Could not download {}. {}", package.title, transfer_problem(error))
-    };
     let mut response = client
         .get(url)
         .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|error| problem(&error))?;
+        .with_context(|| format!("Downloading {name}"))?
+        .error_for_status()
+        .with_context(|| format!("Downloading {name}"))?;
     let total = response.content_length();
     ensure!(
         total.is_none_or(|bytes| bytes <= MAX_DOWNLOAD),
@@ -471,7 +438,7 @@ fn download(
     let mut last = Instant::now();
     progress(app, package, name, 0, total);
     loop {
-        let read = response.read(&mut buffer).map_err(|error| problem(&error))?;
+        let read = response.read(&mut buffer)?;
         if read == 0 {
             break;
         }
@@ -664,36 +631,6 @@ pub fn import(app: &AppHandle, root: &Path, id: &str, files: &[PathBuf]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn download_errors_show_a_stable_reason_without_network_details() {
-        use std::io::{Error, ErrorKind};
-        let tls = Error::other(Error::other("invalid peer certificate: UnknownIssuer"));
-        assert_eq!(transfer_problem(&tls), "Certificate verification failed.");
-        assert_eq!(transfer_problem(&Error::other("DNS error for private-host")), "DNS lookup failed.");
-        assert_eq!(transfer_problem(&Error::from(ErrorKind::TimedOut)), "Connection timed out.");
-        assert_eq!(transfer_problem(&Error::other("transport details")), "Network request failed.");
-    }
-
-    #[test]
-    fn sdl_license_matches_get_runtimes_layout() {
-        let temp = tempfile::tempdir().unwrap();
-        let sdl = lookup("sdl").unwrap();
-        let license = sdl
-            .members
-            .iter()
-            .find(|m| m.in_archive == "LICENSE.txt")
-            .unwrap();
-        assert_eq!(license.name, "sdl3-license.txt");
-
-        fs::write(temp.path().join("SDL3.dll"), b"placeholder").unwrap();
-        fs::write(temp.path().join("LICENSE.txt"), b"unrelated").unwrap();
-        assert_eq!(status(temp.path(), sdl).missing, ["sdl3-license.txt"]);
-        fs::write(temp.path().join("sdl3-license.txt"), b"placeholder").unwrap();
-        let installed = status(temp.path(), sdl);
-        assert!(installed.missing.is_empty());
-        assert!(installed.mismatched.contains(&"sdl3-license.txt"));
-    }
 
     #[test]
     fn commit_creates_nested_runtime_directories() {

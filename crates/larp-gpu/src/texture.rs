@@ -302,6 +302,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             crate::formatviews::add(crate::formatviews::N::Copies, 1);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
+            list.flush_pending_barriers();
             // SAFETY: an open list and live compatible resources (`from` is in
             // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
             unsafe { list.list.CopyResource(to, from) };
@@ -550,6 +551,7 @@ pub(crate) struct Part {
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
 pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
+    let _stage = crate::critical::stage(crate::critical::Stage::Detile);
     let _zone = larp_tracy::zone!("texture: detile");
     for p in parts {
         let f = p.footprint.Footprint;

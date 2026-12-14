@@ -1986,6 +1986,9 @@ fn writers_done(generation: usize) {
 const LONG_WAIT: std::time::Duration = std::time::Duration::from_millis(2);
 
 fn waited_long(waited: std::time::Duration) {
+    if waited >= LONG_WAIT && crate::cut_trace() {
+        tracing::info!(frame = crate::frame::current(), us = waited.as_micros() as u64, "transition feed wait");
+    }
     if waited < LONG_WAIT {
         return;
     }
@@ -2134,6 +2137,29 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 pub(crate) fn holds(at: u64, len: u64) -> bool {
     let end = RANGE[1].load(Ordering::Acquire);
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+}
+
+/// Whether title memory `[at, at + len)` intersects the card's own GPU-written
+/// ranges ([`cards_own`], frame heaps 4 & 5), or `cards_own` has not yet been
+/// registered by the first frame-heap flip (conservatively returns `true`).
+pub(crate) fn touches_cards_own(at: u64, len: u64) -> bool {
+    if len == 0 {
+        return false;
+    }
+    if !CARDS_OWN_ANY.load(Ordering::Acquire) {
+        return true;
+    }
+    let from = at as usize;
+    let to = from.saturating_add(len as usize);
+    cards_own_mine(|own| {
+        let Some(ranges) = own else {
+            return true;
+        };
+        if ranges.is_empty() {
+            return true;
+        }
+        ranges.iter().any(|&(a, b)| a < to && b > from)
+    })
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
@@ -5006,6 +5032,26 @@ mod tests {
             actual[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn touches_cards_own_respects_registered_ranges() {
+        // Conservatively true when cards_own is empty (before first frame flip).
+        cards_own(&[]);
+        assert!(touches_cards_own(0x1000, 64));
+        assert!(!touches_cards_own(0x1000, 0));
+
+        cards_own(&[(0x2000, 0x3000), (0x5000, 0x6000)]);
+        assert!(!touches_cards_own(0x1000, 0x1000)); // ends right at 0x2000
+        assert!(touches_cards_own(0x1ff0, 0x20)); // straddles start
+        assert!(touches_cards_own(0x2400, 0x100)); // inside first range
+        assert!(touches_cards_own(0x2ff0, 0x20)); // straddles end
+        assert!(!touches_cards_own(0x3000, 0x2000)); // between ranges
+        assert!(touches_cards_own(0x5000, 0x10)); // starts at second range
+        assert!(!touches_cards_own(0x6000, 0x100)); // after second range
+
+        // Reset clean state for any subsequent tests.
+        cards_own(&[]);
     }
 
     #[test]

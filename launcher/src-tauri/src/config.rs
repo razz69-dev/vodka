@@ -35,44 +35,6 @@ pub struct Paths {
     pub cache_dir: PathBuf,
     pub bindings: PathBuf,
     pub shader_replace: PathBuf,
-    /// Extra mods folder (`LARP_MODS_DIR`), searched before `mods` beside vodka.exe.
-    pub mods_dir: PathBuf,
-}
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PlayStationInput {
-    #[default]
-    Auto,
-    Native,
-    Sdl,
-}
-
-// Read the old checkbox only when the new selection is absent. A serde
-// alias would reject configs containing both keys as a duplicate field.
-mod ds_input {
-    use super::PlayStationInput;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PlayStationInput, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct SavedInput {
-            ds_input: Option<PlayStationInput>,
-            #[serde(default)]
-            ds_prefer_native: bool,
-        }
-        let saved = SavedInput::deserialize(deserializer)?;
-        Ok(saved.ds_input.unwrap_or(if saved.ds_prefer_native {
-            PlayStationInput::Native
-        } else {
-            PlayStationInput::Auto
-        }))
-    }
-
-    pub fn serialize<S: Serializer>(mode: &PlayStationInput, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_map([("dsInput", mode)])
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -83,7 +45,6 @@ pub struct LaunchOptions {
     pub skip_intro: bool,
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
-    pub kept_mips_mb: Option<u64>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
     pub dlss_preset: String,
@@ -92,20 +53,12 @@ pub struct LaunchOptions {
     pub mip_bias: Option<f32>,
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
-    pub prepare_mode: String,
     pub perf_overlay: bool,
-    pub hide_pipeline_banner: bool,
-    pub auto_minimize: bool,
-    pub game_language: String,
     pub ultrawide: bool,
-    pub disable_native_mods: bool,
     pub allow_tearing: bool,
     pub vsync: bool,
     pub async_compute: bool,
     pub weather_fix: bool,
-    pub gpu_crash_diagnostics: bool,
-    #[serde(flatten, with = "ds_input")]
-    pub ds_input: PlayStationInput,
     pub ds_triggers: bool,
     pub ds_trigger_strength: String,
     pub ds_lightbar: String,
@@ -123,28 +76,20 @@ impl Default for LaunchOptions {
             skip_intro: true,
             stream_budget: None,
             card_budget: None,
-            kept_mips_mb: None,
             ultimate_edition: false,
             vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
             mip_bias: None,
-            subrender_workers: 8,
+            subrender_workers: 0, // Auto. Keep explicit 5..=8 choices in existing profiles.
             lazy_pipelines: false,
-            prepare_mode: "full".into(),
             perf_overlay: false,
-            hide_pipeline_banner: false,
-            auto_minimize: true,
-            game_language: "auto".into(),
             ultrawide: false,
-            disable_native_mods: false,
             allow_tearing: true,
             vsync: false,
             async_compute: true,
             weather_fix: false,
-            gpu_crash_diagnostics: false,
-            ds_input: PlayStationInput::Auto,
             ds_triggers: true,
             ds_trigger_strength: "strong".into(),
             ds_lightbar: "dynamic".into(),
@@ -172,53 +117,12 @@ impl Default for Theme {
     }
 }
 
-/// Use the Windows display language, which may differ from the regional format.
-pub fn system_language() -> Option<String> {
-    #[cfg(windows)]
-    {
-        use windows::Win32::Globalization::{GetUserDefaultUILanguage, LCIDToLocaleName};
-        let mut name = [0u16; 85];
-        // SAFETY: the default sort ID is zero. The binding supplies the buffer length.
-        let n = unsafe { LCIDToLocaleName(u32::from(GetUserDefaultUILanguage()), Some(&mut name), 0) };
-        if n > 1 {
-            return String::from_utf16(&name[..n as usize - 1]).ok();
-        }
-    }
-    None
-}
-
-fn default_language() -> String {
-    "auto".into()
-}
-
-pub const SUPPORTED_LANGUAGES: &[&str] = &[
-    "auto", "ar", "en", "zh-CN", "zh-TW", "es", "pt-BR", "fr", "de", "ru", "it", "pl", "tr", "ko",
-];
-
-pub const SUPPORTED_GAME_LANGUAGES: &[&str] = &[
-    "auto", "en-US", "fr-FR", "de-DE", "it-IT", "es-ES", "es-MX", "pt-BR", "pt-PT", "ru-RU",
-    "pl-PL", "ko-KR", "zh-CN", "zh-TW",
-];
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Config {
     pub paths: Paths,
     pub launch: LaunchOptions,
     pub theme: Theme,
-    #[serde(default = "default_language")]
-    pub language: String,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            paths: Paths::default(),
-            launch: LaunchOptions::default(),
-            theme: Theme::default(),
-            language: default_language(),
-        }
-    }
 }
 
 impl Config {
@@ -246,8 +150,8 @@ impl Config {
             .filter(|dir| !dir.as_os_str().is_empty())
             .flat_map(|dir| {
                 [
-                    dir.join("vodka.exe"),
-                    dir.join("bin").join("vodka.exe"),
+                    dir.join("whiskey.exe"),
+                    dir.join("bin").join("whiskey.exe"),
                     dir.join("larp.exe"),
                     dir.join("bin").join("larp.exe"),
                 ]
@@ -262,23 +166,22 @@ impl Config {
                 PathBuf::new()
             }
         });
-        let data_dir = from_env("LARP_DATA_DIR")
-            .or_else(|| existing_subdir(&game_dir, "data"))
-            .or_else(|| beside.and_then(|dir| existing_subdir(dir, "data")))
-            .unwrap_or_else(|| base.join("data"));
-        // A portable install keeps its cache beside the launcher (#709).
-        let cache_dir = from_env("LARP_CACHE_DIR")
-            .or_else(|| beside.and_then(|dir| existing_subdir(dir, "cache")))
-            .unwrap_or_else(|| base.join("cache"));
+        let data_dir = from_env("LARP_DATA_DIR").unwrap_or_else(|| {
+            let packaged = game_dir.join("data");
+            if packaged.is_absolute() && packaged.is_dir() {
+                packaged
+            } else {
+                base.join("data")
+            }
+        });
         Self {
             paths: Paths {
                 game_dir,
                 larp_exe,
                 data_dir,
                 bindings,
-                cache_dir,
+                cache_dir: from_env("LARP_CACHE_DIR").unwrap_or_else(|| base.join("cache")),
                 shader_replace: from_env("LARP_SHADER_REPLACE").unwrap_or_default(),
-                mods_dir: PathBuf::new(),
             },
             ..Self::default()
         }
@@ -288,29 +191,22 @@ impl Config {
         let path = base.join("launcher-config.json");
         match fs::read(&path) {
             Ok(bytes) => {
-                // serde_json rejects a UTF-8 byte order mark, which Windows editors add.
-                let json = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-                let mut config: Self = serde_json::from_slice(json)
+                let mut config: Self = serde_json::from_slice(&bytes)
                     .with_context(|| format!("Reading {}", path.display()))?;
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
-                let clamped = config.launch.subrender_workers.clamp(5, 8);
+                let clamped = match config.launch.subrender_workers {
+                    0 => 0,
+                    n => n.clamp(5, 8),
+                };
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
                     dirty = true;
                 }
                 if config.launch.rt != "hardware" {
                     config.launch.rt = "hardware".into();
-                    dirty = true;
-                }
-                if !SUPPORTED_LANGUAGES.contains(&config.language.as_str()) {
-                    config.language = default_language();
-                    dirty = true;
-                }
-                if !SUPPORTED_GAME_LANGUAGES.contains(&config.launch.game_language.as_str()) {
-                    config.launch.game_language = "auto".into();
                     dirty = true;
                 }
                 if dirty {
@@ -372,24 +268,12 @@ impl Config {
             "Choose a ray tracing mode"
         );
         ensure!(
-            SUPPORTED_LANGUAGES.contains(&self.language.as_str()),
-            "Choose a supported launcher language"
-        );
-        ensure!(
-            SUPPORTED_GAME_LANGUAGES.contains(&options.game_language.as_str()),
-            "Choose a supported game language"
-        );
-        ensure!(
             options.mip_bias.is_none_or(f32::is_finite),
             "Mip bias must be a finite number"
         );
         ensure!(
-            matches!(options.prepare_mode.as_str(), "full" | "balanced" | "fast"),
-            "Choose a supported shader preparation mode"
-        );
-        ensure!(
-            (5..=8).contains(&options.subrender_workers),
-            "Subrender workers must be between 5 and 8"
+            matches!(options.subrender_workers, 0 | 5..=8),
+            "Choose Auto or 5 to 8 subrender workers"
         );
         for (label, value) in [
             ("Stream budget", options.stream_budget),
@@ -451,48 +335,28 @@ pub fn writable_dir(path: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// `<dir>/<name>` when `dir` is absolute and already holds that folder:
-/// the `data` and `cache` folders of a packaged or portable install.
-fn existing_subdir(dir: &Path, name: &str) -> Option<PathBuf> {
-    let sub = dir.join(name);
-    (sub.is_absolute() && sub.is_dir()).then_some(sub)
-}
-
 pub fn data_dir(path: &Path) -> Result<PathBuf> {
     let dir = writable_dir(path)?;
     writable_dir(&dir.join("7952987A"))?;
     Ok(dir)
 }
 
-/// A custom runner may have any name, including in the title directory.
-/// Check both the saved name and the file it points at before launching (#1456).
-pub fn validate_runner_target(path: &Path) -> Result<()> {
-    let resolved = path.canonicalize().ok();
-    check_runner_names(path, resolved.as_deref())
-}
-
-fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
-    const LAUNCHER: &str =
-        "That is the launcher itself (vodka-launcher.exe). Select vodka.exe instead.";
-    for candidate in std::iter::once(path).chain(resolved) {
-        if let Some(name) = candidate.file_name() {
-            ensure!(
-                !name.eq_ignore_ascii_case(GAME_EXE),
-                "Select the VODKA executable (vodka.exe)"
-            );
-            ensure!(
-                !name.eq_ignore_ascii_case("vodka-launcher.exe")
-                    && !name.eq_ignore_ascii_case("larp-launcher.exe"),
-                LAUNCHER
-            );
-        }
+pub fn is_launcher_exe(path: &Path) -> bool {
+    let by_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case("whiskey-launcher.exe")
+                || n.eq_ignore_ascii_case("larp-launcher.exe")
+                || n.eq_ignore_ascii_case("vodka-launcher.exe")
+        });
+    if by_name {
+        return true;
     }
-    if let Some(given) = resolved
-        && let Ok(current) = env::current_exe().and_then(|p| p.canonicalize())
-    {
-        ensure!(given != current, LAUNCHER);
+    if let (Ok(given), Ok(current)) = (path.canonicalize(), std::env::current_exe().and_then(|p| p.canonicalize())) {
+        return given == current;
     }
-    Ok(())
+    false
 }
 
 pub fn validate_path(key: &str, path: &Path) -> Result<()> {
@@ -509,21 +373,18 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
                     && path
                         .extension()
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-                "Select the VODKA executable (vodka.exe)"
+                "Select the Whiskey executable (whiskey.exe)"
             );
-            validate_runner_target(path)?;
+            ensure!(
+                !is_launcher_exe(path),
+                "That is the launcher itself (whiskey-launcher.exe). Select whiskey.exe instead."
+            );
         }
         "dataDir" => {
             data_dir(path)?;
         }
         "cacheDir" => {
             writable_dir(path)?;
-        }
-        "modsDir" => {
-            ensure!(
-                path.as_os_str().is_empty() || absolute(path)?.is_dir(),
-                "Select a mods folder"
-            );
         }
         "shaderReplace" => {
             ensure!(
@@ -556,7 +417,7 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
     {
-        let sibling = parent.join("vodka.exe");
+        let sibling = parent.join("whiskey.exe");
         if sibling.is_file() {
             paths.larp_exe = sibling;
             return true;
@@ -565,9 +426,9 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_vodka = dir.join("vodka.exe");
-        if beside_vodka.is_file() {
-            paths.larp_exe = beside_vodka;
+        let beside_whiskey = dir.join("whiskey.exe");
+        if beside_whiskey.is_file() {
+            paths.larp_exe = beside_whiskey;
             return true;
         }
     }
@@ -579,61 +440,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn runner_check_uses_both_selected_and_resolved_names() {
-        let alias = Path::new("custom-runner.exe");
-        let game = Path::new(GAME_EXE);
-        let launcher = Path::new("VODKA-Launcher.exe");
-        assert!(check_runner_names(alias, Some(game)).is_err());
-        assert!(check_runner_names(game, Some(alias)).is_err());
-        assert!(check_runner_names(alias, Some(launcher)).is_err());
-        assert!(check_runner_names(launcher, None).is_err());
-        assert!(check_runner_names(alias, Some(Path::new("vodka.exe"))).is_ok());
-    }
-
-    #[test]
-    fn playstation_input_migrates_the_checkbox_and_round_trips_one_choice() {
-        use PlayStationInput::{Auto, Native, Sdl};
-        for (json, expected) in [
-            (r#"{}"#, Auto),
-            (r#"{"launch":{}}"#, Auto),
-            (r#"{"launch":{"dsPreferNative":false}}"#, Auto),
-            (r#"{"launch":{"dsPreferNative":true}}"#, Native),
-            (r#"{"launch":{"dsPreferNative":true,"dsInput":"sdl"}}"#, Sdl),
-            (r#"{"launch":{"dsInput":"auto","dsPreferNative":true}}"#, Auto),
-        ] {
-            let config: Config = serde_json::from_str(json).unwrap();
-            assert_eq!(config.launch.ds_input, expected);
+    fn automatic_recording_is_only_the_default_for_new_profiles() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{}}"#).unwrap();
+        assert_eq!(config.launch.subrender_workers, 0);
+        assert!(config.launch.async_compute);
+        for n in 0..=9 {
+            config.launch.subrender_workers = n;
+            assert_eq!(config.validate().is_ok(), matches!(n, 0 | 5..=8));
         }
-        let mut config = Config::default();
-        config.launch.ds_triggers = false;
-        config.launch.ds_haptics = false;
-        config.launch.ds_trigger_strength = "weak".into();
-        config.launch.ds_lightbar = "amber".into();
-        for (mode, value) in [(Native, "native"), (Sdl, "sdl"), (Auto, "auto")] {
-            config.launch.ds_input = mode;
-            config.validate().unwrap();
-            let saved = serde_json::to_value(&config).unwrap();
-            assert_eq!(saved["launch"]["dsInput"], value);
-            assert!(saved["launch"].get("dsPreferNative").is_none());
-            assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
-        }
-    }
-
-    #[test]
-    fn old_configs_keep_full_preparation_and_modes_round_trip() {
-        let mut config: Config = serde_json::from_str(r#"{"launch": {"lazyPipelines": true}}"#).unwrap();
-        assert_eq!(config.launch.prepare_mode, "full");
-        for mode in ["fast", "balanced", "full"] {
-            config.launch.prepare_mode = mode.into();
-            config.validate().unwrap();
-            let saved = serde_json::to_value(&config).unwrap();
-            assert_eq!(saved["launch"]["prepareMode"], mode);
-            let restored = serde_json::from_value::<Config>(saved).unwrap();
-            assert_eq!(restored.launch.prepare_mode, mode);
-            assert!(restored.launch.lazy_pipelines);
-        }
-        config.launch.prepare_mode = "unsupported".into();
-        assert!(config.validate().is_err());
+        let existing: Config = serde_json::from_str(r#"{"launch":{"subrenderWorkers":8}}"#).unwrap();
+        assert_eq!(existing.launch.subrender_workers, 8);
     }
 
     #[test]
@@ -661,38 +477,6 @@ mod tests {
     }
 
     #[test]
-    fn launcher_language_follows_windows_unless_explicitly_chosen() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("launcher-config.json");
-        for (json, expected) in [
-            ("{}", "auto"),
-            (r#"{"language":"en"}"#, "en"),
-            (r#"{"language":"ar"}"#, "ar"),
-            (r#"{"language":"unknown"}"#, "auto"),
-        ] {
-            fs::write(&path, json).unwrap();
-            let config = Config::load(dir.path()).unwrap();
-            assert_eq!(config.language, expected);
-            assert_eq!(config.launch.game_language, "auto");
-            config.validate().unwrap();
-        }
-    }
-
-    #[test]
-    fn loads_a_config_saved_with_a_utf8_bom() {
-        // Windows PowerShell and older Notepad write UTF-8 with a byte order mark.
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("launcher-config.json"),
-            "\u{feff}{\"language\":\"de\",\"launch\":{\"console\":\"series-x\"}}",
-        )
-        .unwrap();
-        let loaded = Config::load(dir.path()).unwrap();
-        assert_eq!(loaded.language, "de");
-        assert_eq!(loaded.launch.console, "series-x");
-    }
-
-    #[test]
     fn migrates_legacy_rt_off_to_hardware() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
@@ -705,18 +489,18 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_larp_exe_to_vodka_exe() {
+    fn migrates_legacy_larp_exe_to_whiskey_exe() {
         let dir = tempfile::tempdir().unwrap();
         let legacy = dir.path().join("larp.exe");
-        let vodka = dir.path().join("vodka.exe");
+        let whiskey = dir.path().join("whiskey.exe");
         fs::write(&legacy, b"old").unwrap();
-        fs::write(&vodka, b"new").unwrap();
+        fs::write(&whiskey, b"new").unwrap();
         let mut paths = Paths {
             larp_exe: legacy,
             ..Paths::default()
         };
         assert!(migrate_core_exe(&mut paths, None));
-        assert_eq!(paths.larp_exe, vodka);
+        assert_eq!(paths.larp_exe, whiskey);
     }
 
     #[test]
@@ -740,29 +524,6 @@ mod tests {
         assert_eq!(
             Config::load(dir.path()).unwrap().theme.colors["accent"],
             "#333333"
-        );
-    }
-
-    #[test]
-    fn existing_subdir_finds_portable_folders_only_when_present() {
-        let install = tempfile::tempdir().unwrap();
-        fs::create_dir(install.path().join("cache")).unwrap();
-        fs::write(install.path().join("data"), b"").unwrap();
-
-        assert_eq!(
-            existing_subdir(install.path(), "cache"),
-            Some(install.path().join("cache"))
-        );
-        assert_eq!(
-            existing_subdir(install.path(), "data"),
-            None,
-            "a file is not a folder"
-        );
-        assert_eq!(existing_subdir(install.path(), "missing"), None);
-        assert_eq!(
-            existing_subdir(Path::new(""), "src"),
-            None,
-            "an unset directory never resolves against the working directory"
         );
     }
 }

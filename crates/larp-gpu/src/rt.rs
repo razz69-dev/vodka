@@ -2701,6 +2701,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let pre_barriers = pre_targets.map(pool_uav_barrier);
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.
+        l.flush_pending_barriers();
         l.note_rt_write();
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
@@ -4127,6 +4128,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         write_copies(&ready.copies, l, &jobs, &writes);
         passes = true;
     }
+    l.flush_pending_barriers();
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.

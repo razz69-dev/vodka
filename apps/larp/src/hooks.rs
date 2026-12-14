@@ -1154,14 +1154,17 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
     let priority = larp_hle::modules::placement::recording_priority_enabled();
-    if !larp_tracy::ON && !priority {
+    // Also with the card's time summed (`LARP_CARD_TIMES`), which reports
+    // it by phase.
+    let card_times = std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0");
+    if !larp_tracy::ON && !priority && !card_times {
         return;
     }
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!(priority, "hook: no render phase hook for this build");
         return;
     };
-    if larp_tracy::ON {
+    if larp_tracy::ON || card_times {
         name_phases(phases);
     }
     let f = phases.invoke;

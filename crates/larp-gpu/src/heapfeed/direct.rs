@@ -65,10 +65,8 @@ const SPAN: usize = 64 << 10;
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
+        crate::explicit_bool_env("LARP_HEAP_DIRECT")
+            .unwrap_or_else(|| crate::rebar_fast_path().heap_direct)
     })
 }
 

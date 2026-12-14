@@ -84,7 +84,7 @@ fn sparse_unmap_waits_for_pending_copies() {
 
     let ordered = host.tiles_after_copies();
     host.tiles_send(false, |graphics| {
-        let waited = host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS];
+        let waited = host.copy_waited.lock().unwrap().covered[crate::queues::GRAPHICS];
         assert_eq!(waited == pending, ordered, "new mapping copy policy");
         unsafe { graphics.Signal(&progress, 1) }.unwrap()
     });
@@ -95,7 +95,7 @@ fn sparse_unmap_waits_for_pending_copies() {
 
     host.tiles_send(true, |graphics| {
         assert_eq!(
-            host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS],
+            host.copy_waited.lock().unwrap().covered[crate::queues::GRAPHICS],
             pending,
             "the unmap reached the graphics queue before the copy wait"
         );
@@ -187,7 +187,15 @@ fn sparse_idle_geometry_unmap_orders_later_copy() {
     let (buffer, first, second) = idle_test::two_tiles(host);
     let mapped = before + 1;
     assert_eq!(host.tiles_sent.load(Ordering::Relaxed), mapped);
-    host.copies_behind_tiles();
+    let target_copy = [CopyUp {
+        class: CopyClass::Pieces,
+        from: upload.clone(),
+        to: buffer.resource().clone(),
+        offset: 0,
+        at: 0,
+        len: 4,
+    }];
+    host.copies_behind_tiles(&target_copy);
     wait_for_marker(&host.tiles_fence, mapped);
     assert_eq!(host.tiles_waited.load(Ordering::Relaxed), mapped);
 
@@ -199,7 +207,7 @@ fn sparse_idle_geometry_unmap_orders_later_copy() {
         host.queues[GRAPHICS].Signal(&graphics, 1).unwrap();
         host.copy_queue.Signal(&probe, 1).unwrap();
     }
-    host.copies_behind_tiles();
+    host.copies_behind_tiles(&target_copy);
     assert_eq!(host.tiles_waited.load(Ordering::Relaxed), expected);
     // Only the probe may pass the gated unmap in the negative control.
     // Put an independent safety wait AFTER it so even a missing production

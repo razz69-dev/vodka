@@ -1,20 +1,5 @@
 export type Values = Record<string, string>
-export type Language =
-  | 'auto'
-  | 'ar'
-  | 'en'
-  | 'zh-CN'
-  | 'zh-TW'
-  | 'es'
-  | 'pt-BR'
-  | 'fr'
-  | 'de'
-  | 'ru'
-  | 'it'
-  | 'pl'
-  | 'tr'
-  | 'ko'
-export type Tab = 'Play' | 'Setup' | 'Settings' | 'Mods' | 'Runtimes' | 'Console'
+export type Tab = 'Play' | 'Setup' | 'Settings' | 'Runtimes' | 'Console'
 export type ProcessKind = 'play' | 'shaders' | 'profile'
 export type SettingsTab = 'graphics' | 'upscaling' | 'keybinds' | 'game' | 'advanced'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
@@ -31,7 +16,6 @@ export interface Paths {
   cacheDir: string
   bindings: string
   shaderReplace: string
-  modsDir: string
 }
 
 export interface LaunchOptions {
@@ -40,7 +24,6 @@ export interface LaunchOptions {
   skipIntro: boolean
   streamBudget: number | null
   cardBudget: number | null
-  keptMipsMb: number | null
   ultimateEdition: boolean
   viceCityPack: boolean
   dlssPreset: string
@@ -49,19 +32,12 @@ export interface LaunchOptions {
   mipBias: number | null
   subrenderWorkers: number
   lazyPipelines: boolean
-  prepareMode: 'full' | 'balanced' | 'fast'
   perfOverlay: boolean
-  hidePipelineBanner: boolean
-  autoMinimize: boolean
-  gameLanguage: string
   ultrawide: boolean
-  disableNativeMods: boolean
   allowTearing: boolean
   vsync: boolean
   asyncCompute: boolean
   weatherFix: boolean
-  gpuCrashDiagnostics: boolean
-  dsInput: 'auto' | 'native' | 'sdl'
   dsTriggers: boolean
   dsTriggerStrength: string
   dsLightbar: string
@@ -80,7 +56,6 @@ export interface Config {
   paths: Paths
   launch: LaunchOptions
   theme: Theme
-  language: Language
 }
 
 export interface Definition {
@@ -95,11 +70,10 @@ export interface Definition {
 
 export interface Bootstrap {
   appVersion: string
-  systemLanguage: string | null
+  updatesEnabled: boolean
   config: Config
   configPath: string
   defaultLaunch: LaunchOptions
-  singleKeyActions: string[]
   definitions: Definition[]
   notice: string | null
 }
@@ -126,7 +100,6 @@ export interface UpdateProgress {
 
 export interface Hardware {
   gpu: string | null
-  vendorId: number | null
   vramBytes: number | null
   logicalCores: number
   os: string
@@ -139,8 +112,6 @@ export interface ProcessStatus {
   done: number | null
   total: number | null
   failed: boolean
-  cancelled: boolean
-  startupError: 'agility' | 'gameBuild' | 'enhancedBarriers' | { d3d12: number } | null
 }
 
 export interface LogLine {
@@ -175,16 +146,20 @@ export interface PathCheckState {
   detail: string
 }
 
+export interface ShaderStats {
+  translated: number | null
+  total: number | null
+  cached: number | null
+  pipelines: number | null
+}
+
 export interface LiveTelemetry {
   startedAt: number | null
   fps: number | null
   frameMs: number | null
-  hasIntervalTotal?: boolean
 }
 
 export interface Bindings {
-  /** bindings.ini `Enabled`; false when the user turned VODKA's mouse & keyboard off (e.g. for TrueKeys). Not editable in the UI, only round-tripped. */
-  enabled: boolean
   sensitivity: number
   nativeAim: boolean
   aimSensitivity: number
@@ -194,16 +169,15 @@ export interface Bindings {
   keyboardDriving: boolean
   vehicleAutoCenter: AutoCenterMode
   nativeActions: boolean
-  autoPadLayout: boolean
   wheelWeaponSwitch: boolean
   sprintMode: SprintMode
   keys: Record<string, string[]>
 }
 
 export interface BindingsPayload {
-  source: { path: string; digest: string | null }
-  bindings: Bindings | null
-  error: string | null
+  path: string
+  exists: boolean
+  bindings: Bindings
 }
 
 export interface SetupCheck {

@@ -639,6 +639,44 @@ fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<I
     }
 }
 
+fn compact_fg() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_FG_COMPACT"))
+}
+
+fn trim_input_slots<T>(pool: &mut Vec<Arc<T>>, fits: impl Fn(&T) -> bool) {
+    let mut spare = false;
+    pool.retain(|pair| {
+        if Arc::strong_count(pair) > 1 { return true; }
+        if spare || !fits(pair) { return false; }
+        spare = true;
+        true
+    });
+}
+
+fn evict_mismatched_idle_slots<T>(pool: &mut Vec<Arc<T>>, fits: impl Fn(&T) -> bool) -> usize {
+    let before = pool.len();
+    pool.retain(|pair| Arc::strong_count(pair) > 1 || fits(pair));
+    before.saturating_sub(pool.len())
+}
+
+#[test]
+fn input_trim_keeps_inflight_pairs_and_one_match() {
+    let busy = Arc::new(0);
+    let mut pool = vec![Arc::new(0), busy.clone(), Arc::new(1), Arc::new(1)];
+    trim_input_slots(&mut pool, |&shape| shape == 1);
+    assert_eq!(pool, [busy, Arc::new(1)]);
+}
+
+#[test]
+fn mismatched_idle_eviction_preserves_busy_and_matching_pairs() {
+    let busy_old = Arc::new(0);
+    let mut pool = vec![Arc::new(0), busy_old.clone(), Arc::new(1), Arc::new(1)];
+    let evicted = evict_mismatched_idle_slots(&mut pool, |&shape| shape == 1);
+    assert_eq!(evicted, 1);
+    assert_eq!(pool, [busy_old, Arc::new(1), Arc::new(1)]);
+}
+
 /// Reuses idle copies of the same shape, or makes a pair in a free slot.
 /// If all six are held by lists or presents, this frame skips generation.
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
@@ -653,6 +691,19 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     };
     let made_for = [like(depth_desc), like(vectors_desc)];
     let mut pool = held(&COPIES);
+    if compact_fg() {
+        let evicted = evict_mismatched_idle_slots(&mut pool, |pair| pair.made_for == made_for);
+        if evicted > 0 {
+            tracing::debug!(
+                evicted,
+                remaining = pool.len(),
+                "frame generation (LARP_FG_COMPACT): reclaimed mismatched idle depth/MV input copies"
+            );
+        }
+        if crate::cardmem::under_pressure() {
+            trim_input_slots(&mut pool, |pair| pair.made_for == made_for);
+        }
+    }
     let replace = match copy_slot(&pool, |copies| copies.made_for == made_for)? {
         CopySlot::Reuse(index) => return Some(pool[index].clone()),
         CopySlot::Replace(index) => Some(index),
@@ -704,6 +755,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // it hands them to its upscaler in, which shaders read and so a copy
     // may (`crate::barriers`); our two, which every list leaves in their
     // state of rest.
+    list.flush_pending_barriers();
     unsafe {
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -1795,6 +1847,12 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
     Some(t)
 }
 
+// Count only observed frames. An accepted request or status OK while
+// unfocused or re-arming does not establish that a frame was generated.
+fn observed_extra(presented: u32) -> u32 {
+    presented.saturating_sub(1)
+}
+
 // A field describes this frame's warp only. An unsuccessful warp can still
 // have recorded GPU work, but its output must never reach either picture.
 fn use_warped_picture(path: Option<crate::framewarp::WarpPath>, warped: bool, recorded: bool) -> bool {
@@ -1933,7 +1991,9 @@ fn streamline_frame(
     // before its interface planes and our panel go over it (a copy where it
     // has the window's size, drawn stretched where not). With it DLSS-G
     // leaves the interface and the panel out of what it moves.
-    let hudless: Option<ID3D12Resource> = if size == window {
+    // Streamline only reads the HUD-less tag. A render target can also
+    // receive CopyResource, so native and stretched frames share one slot.
+    let hudless: Option<ID3D12Resource> = if size == window && !compact_fg() {
         p.pictures_for(size, format, 0, &[]).map(|pictures| pictures.kept.clone())
     } else {
         sl_stretched(p, window, format)
@@ -2098,7 +2158,6 @@ fn streamline_frame(
     let continuous = continuous && focused && !changed && active_count == count;
     *earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[Generator::Dlss.index()].fetch_add(u64::from(active_count), Relaxed);
     // How DLSS-G stands (as of the last present), each frame: a change of
     // status is said at once, the rest every ten seconds or so. As Darner
     // does: on, asked for 2 or more, yet showing one frame a present for
@@ -2109,19 +2168,12 @@ fn streamline_frame(
     // record it before F9 applies its post-rearm grace estimate.
     SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
     let (status, presented) = if let Some((status, presented, most)) = state {
-        // The panel's shown rate (F9) counts only the frames Streamline actually
-        // generated. Allow a brief post-rearm grace window (5 presents) so
-        // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
-        // frames when DLSS-G has genuinely stopped (#157).
-        let grace = REARM_GRACE.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1))).unwrap_or(0);
-        let extra = if presented >= 2 {
-            REARM_GRACE.store(0, Relaxed);
-            presented - 1
-        } else if status == 0 && focused && grace > 0 {
-            active_count
-        } else {
-            0
-        };
+        let extra = observed_extra(presented);
+        GENERATED[Generator::Dlss.index()].fetch_add(u64::from(extra), Relaxed);
+        static OBSERVED: AtomicU64 = AtomicU64::new(0);
+        static EXTRAS: AtomicU64 = AtomicU64::new(0);
+        OBSERVED.fetch_add(1, Relaxed);
+        EXTRAS.fetch_add(u64::from(extra), Relaxed);
         crate::overlay::perf::presented_more(u64::from(extra));
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
@@ -2141,6 +2193,9 @@ fn streamline_frame(
             tracing::info!(
                 status = format_args!("{status:#x}"),
                 presented_each = presented,
+                focused,
+                observed_presents = OBSERVED.swap(0, Relaxed),
+                observed_extra = EXTRAS.swap(0, Relaxed),
                 most_generated = most,
                 hudless = has_hudless,
                 "DLSS frame generation: running"
@@ -2513,6 +2568,11 @@ mod tests {
         for invalid in [None, Some((1, 2, 1)), Some((0, 0, 1)), Some((0, u32::MAX, 1))] {
             assert_eq!(recent_presents(prior, true, invalid), 0);
         }
+    }
+
+    #[test]
+    fn only_count_frames_reported_by_streamline() {
+        assert_eq!([0, 1, 2, 3, 4].map(super::observed_extra), [0, 0, 1, 2, 3]);
     }
 
     #[test]

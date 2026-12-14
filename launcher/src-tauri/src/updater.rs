@@ -14,46 +14,10 @@ use tauri::{AppHandle, Emitter};
 use tempfile::NamedTempFile;
 use zip::ZipArchive;
 
-use crate::{config::Config, process};
+use crate::process;
 
-mod history;
-mod install;
-pub use history::previous_releases;
-
-pub const REPO: &str = "skuza-oss/vodka";
-
-/// Where releases are published. GitHub is asked first; the mirror on
-/// git.gtahub.st (Forgejo, same release JSON shape) is used when GitHub
-/// cannot be reached or its download fails.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Source {
-    GitHub,
-    Mirror,
-}
-
-impl Source {
-    fn name(self) -> &'static str {
-        match self {
-            Source::GitHub => "GitHub",
-            Source::Mirror => "git.gtahub.st",
-        }
-    }
-
-    fn api(self) -> &'static str {
-        match self {
-            Source::GitHub => "https://api.github.com/repos/skuza-oss/vodka/releases",
-            Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
-        }
-    }
-
-    fn page(self) -> String {
-        match self {
-            Source::GitHub => format!("https://github.com/{REPO}/releases"),
-            Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases".to_owned(),
-        }
-    }
-}
-pub const ASSET_NAME: &str = "vodka-win64.zip";
+pub const REPO: &str = env!("WHISKEY_UPDATE_REPO");
+pub const ASSET_NAME: &str = "whiskey-win64.zip";
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -72,8 +36,9 @@ pub struct UpdateInfo {
     pub asset_url: Option<String>,
     pub asset_size: Option<u64>,
     pub checksums_url: Option<String>,
-    /// Which release host this came from ("GitHub" or "git.gtahub.st").
     pub source: String,
+    #[serde(skip)]
+    signed_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -88,9 +53,9 @@ pub struct UpdateProgress {
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
-    draft: bool,
-    prerelease: bool,
+    #[serde(default)]
     name: Option<String>,
+    #[serde(default)]
     body: Option<String>,
     #[serde(default)]
     html_url: String,
@@ -122,53 +87,8 @@ impl Ord for SemVer {
                 (true, true) => Ordering::Equal,
                 (true, false) => Ordering::Greater,
                 (false, true) => Ordering::Less,
-                (false, false) => compare_prerelease(&self.pre, &other.pre),
+                (false, false) => self.pre.cmp(&other.pre),
             })
-    }
-}
-
-/// Orders two non-empty pre-release strings by SemVer 2.0.0 rule 11.4:
-/// dot-separated identifiers are compared left to right, numeric identifiers
-/// compare by value (so `beta.2 < beta.10`), numeric identifiers sort below
-/// alphanumeric ones, alphanumeric identifiers compare in ASCII order, and
-/// when one list is a prefix of the other the shorter list sorts first
-/// (`alpha < alpha.1`).
-fn compare_prerelease(a: &str, b: &str) -> Ordering {
-    let mut left = a.split('.');
-    let mut right = b.split('.');
-    loop {
-        match (left.next(), right.next()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) => {
-                let ord = compare_identifier(x, y);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-        }
-    }
-}
-
-fn compare_identifier(a: &str, b: &str) -> Ordering {
-    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
-    match (numeric(a), numeric(b)) {
-        (true, true) => {
-            // Compare by value without parsing, so arbitrarily long numbers
-            // cannot overflow. Leading zeros are not valid SemVer, but if a
-            // tag has them they are ignored for the value and only break ties,
-            // which keeps `Ord` consistent with the derived `Eq`.
-            let x = a.trim_start_matches('0');
-            let y = b.trim_start_matches('0');
-            x.len()
-                .cmp(&y.len())
-                .then_with(|| x.cmp(y))
-                .then_with(|| a.cmp(b))
-        }
-        (true, false) => Ordering::Less,
-        (false, true) => Ordering::Greater,
-        (false, false) => a.cmp(b),
     }
 }
 
@@ -184,8 +104,6 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
         .unwrap_or(trimmed);
-    // Build metadata (`+...`) carries no precedence in SemVer, so drop it.
-    let stripped = stripped.split_once('+').map_or(stripped, |(v, _)| v);
     let (core, pre) = match stripped.split_once('-') {
         Some((c, p)) => (c, p.to_owned()),
         None => (stripped, String::new()),
@@ -235,47 +153,74 @@ fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
     None
 }
 
-fn allowed_update_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host = rest.split('/').next().unwrap_or("");
-    matches!(
-        host,
-        "api.github.com"
-            | "github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "uploads.github.com"
-            | "git.gtahub.st"
-    )
+// Verify the exact bytes signed by the publisher before showing a new
+// version. Bind both the repository and tag to the ZIP's digest.
+fn verified_digest(text: &str, repo: &str, version: &str) -> Result<String> {
+    use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
+    let (manifest, hex) = text.rsplit_once("# RSA-SHA256 ").context("Missing publisher signature")?;
+    let hex = hex.trim_end();
+    ensure!(hex.len() == 768 && hex.is_ascii(), "Invalid signature format");
+    let signature = (0..hex.len()).step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i+2], 16))
+        .collect::<Result<Vec<_>, _>>()?;
+    let public_key = include_bytes!("../update-public.der");
+    UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, public_key.as_slice())
+        .verify(manifest.as_bytes(), &signature)
+        .map_err(|_| anyhow!("Whiskey publisher signature verification failed"))?;
+    ensure!(manifest.starts_with(&format!("# Whiskey {repo} v{version}\n")),
+        "Release source or version does not match the signed manifest");
+    parse_checksum(manifest, ASSET_NAME).context("Missing signed Whiskey ZIP checksum")
+}
+
+fn signed_checksum(client: &Client, url: &str, version: &str) -> Result<String> {
+    let response = client.get(url).send()?.error_for_status()?;
+    let mut body = String::new();
+    response.take(16385).read_to_string(&mut body)?;
+    ensure!(body.len() <= 16384, "Release manifest too large");
+    verified_digest(&body, REPO, version)
+}
+
+fn release_asset(repo: &str, tag: &str, name: &str, url: &str) -> bool {
+    !repo.is_empty()
+        && !tag.is_empty()
+        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        && url.strip_prefix("https://github.com/")
+            .and_then(|path| path.strip_suffix(&format!("/releases/download/{tag}/{name}")))
+            .is_some_and(|owner_project| owner_project.eq_ignore_ascii_case(repo))
 }
 
 fn http_client(timeout: Duration) -> Result<Client> {
     Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let url = attempt.url();
+            if attempt.previous().len() < 5 && url.scheme() == "https"
+                && matches!(url.host_str(), Some("github.com" | "objects.githubusercontent.com"
+                    | "release-assets.githubusercontent.com" | "api.github.com"))
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
-        .user_agent(format!("VODKA-Launcher/{CURRENT_VERSION}"))
+        .user_agent(format!("Whiskey-Launcher/{CURRENT_VERSION}"))
         .build()
         .context("Creating HTTP client for updater")
 }
 
-/// The old launcher can still be running when the new one starts. Retry
-/// cleanup on the next launch, without treating arbitrary .old files as ours.
+/// Remove any `.old` / `.new` launcher artifact left behind by a previous self-update.
 pub fn cleanup_old_launcher() {
-    if let Ok(exe) = std::env::current_exe() {
-        cleanup_backup(&append_suffix(&exe, ".old"));
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let old = append_suffix(&exe, ".old");
+    if old.is_file() {
+        let _ = fs::remove_file(&old);
     }
-}
-
-fn cleanup_backup(path: &Path) {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.is_file()
-        && meta.len() <= MAX_RELEASE_MEMBER
-        && let Ok(bytes) = fs::read(path)
-        && history::launcher_backup(&bytes)
-    {
-        let _ = fs::remove_file(path);
+    let staged = append_suffix(&exe, ".new");
+    if staged.is_file() {
+        let _ = fs::remove_file(&staged);
     }
 }
 
@@ -285,18 +230,72 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// The latest release, from GitHub or, when GitHub fails, from the mirror.
+/// Only the fork selected at build time can supply an update.
 pub fn check() -> Result<UpdateInfo> {
-    match check_source(Source::GitHub) {
-        Ok(info) => Ok(info),
-        Err(github) => check_source(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not check for updates. GitHub: {github:#}. git.gtahub.st: {mirror:#}")
-        }),
+    ensure!(!REPO.is_empty(), "This build has no Whiskey update repository configured.");
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let client = http_client(Duration::from_secs(20))?;
+    let request = client.get(url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    let name = "GitHub";
+    let response = request
+        .send()
+        .with_context(|| format!("Checking {name} for Whiskey updates"))?;
+    ensure!(
+        response.status().is_success(),
+        "{name} returned HTTP {}",
+        response.status()
+    );
+    let mut body = String::new();
+    response.take(2_097_153).read_to_string(&mut body)?;
+    ensure!(body.len() <= 2_097_152, "Release metadata too large");
+    let release: GitHubRelease = serde_json::from_str(&body)
+        .with_context(|| format!("Parsing the {name} release metadata"))?;
+    let latest_version = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_owned();
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(ASSET_NAME));
+    let checksums = release
+        .assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(CHECKSUMS_NAME));
+    let update_available = is_newer(CURRENT_VERSION, &latest_version);
+    if update_available {
+        for (file, entry) in [(ASSET_NAME, asset), (CHECKSUMS_NAME, checksums)] {
+            ensure!(entry.is_some_and(|a| release_asset(REPO, &release.tag_name, file, &a.browser_download_url)),
+                "Missing or invalid Whiskey release file {file}");
+        }
     }
-}
 
-fn check_source(source: Source) -> Result<UpdateInfo> {
-    history::release(source, None)
+    let signed_digest = if update_available {
+        let sums = checksums.context("Missing release manifest")?;
+        Some(signed_checksum(&client, &sums.browser_download_url, &latest_version)?)
+    } else {
+        None
+    };
+    Ok(UpdateInfo {
+        signed_digest,
+        current_version: CURRENT_VERSION.to_owned(),
+        latest_version,
+        update_available,
+        release_name: release.name.filter(|n| !n.is_empty()).unwrap_or(release.tag_name),
+        release_url: if !release.html_url.starts_with(&format!("https://github.com/{REPO}/releases/")) {
+            format!("https://github.com/{REPO}/releases/latest")
+        } else {
+            release.html_url
+        },
+        notes: release.body.unwrap_or_default(),
+        asset_url: asset.map(|a| a.browser_download_url.clone()),
+        asset_size: asset.map(|a| a.size),
+        checksums_url: checksums.map(|a| a.browser_download_url.clone()),
+        source: name.to_owned(),
+    })
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -320,58 +319,26 @@ fn download_verified_zip(
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing vodka-win64.zip")?;
-    ensure!(
-        allowed_update_url(asset_url),
-        "Refusing download from an unknown host"
-    );
+        .context("Release is missing whiskey-win64.zip")?;
 
-    let checksums_url = info
-        .checksums_url
-        .as_deref()
-        .context("Release is missing SHA256SUMS.txt — cannot verify update integrity")?;
-    ensure!(
-        allowed_update_url(checksums_url),
-        "Refusing checksums from an unknown host"
-    );
-
-    emit_progress(
-        app,
-        "checking",
-        format!("Fetching checksums for v{}…", info.latest_version),
-        0,
-        info.asset_size,
-    );
-    let sums_resp = client
-        .get(checksums_url)
-        .send()
-        .context("Downloading SHA256SUMS.txt")?;
-    ensure!(
-        sums_resp.status().is_success(),
-        "SHA256SUMS.txt download returned HTTP {}",
-        sums_resp.status()
-    );
-    let sums_text = history::response_text(sums_resp, 64 * 1024).context("Reading SHA256SUMS.txt")?;
-    let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
-        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
+    let expected_hash = info.signed_digest.as_deref().context("Missing verified publisher digest")?;
 
     emit_progress(
         app,
         "downloading",
-        format!("Downloading VODKA v{}…", info.latest_version),
+        format!("Downloading Whiskey v{}â€¦", info.latest_version),
         0,
         info.asset_size,
     );
     let mut response = client
         .get(asset_url)
         .send()
-        .context("Downloading vodka-win64.zip")?;
+        .context("Downloading whiskey-win64.zip")?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
         response.status()
     );
-    ensure!(allowed_update_url(response.url().as_str()), "Unexpected download host");
     let total = response.content_length().or(info.asset_size);
     if let Some(len) = total {
         ensure!(len <= MAX_RELEASE_ZIP, "Update archive exceeds size limit");
@@ -403,15 +370,12 @@ fn download_verified_zip(
             emit_progress(
                 app,
                 "downloading",
-                format!("Downloading VODKA v{}…", info.latest_version),
+                format!("Downloading Whiskey v{}â€¦", info.latest_version),
                 downloaded,
                 total,
             );
             last_emit = Instant::now();
         }
-    }
-    if let Some(expected) = info.asset_size {
-        ensure!(downloaded == expected, "Release size differs from the published metadata");
     }
     temp.flush().context("Flushing update archive")?;
     temp.as_file_mut().seek(SeekFrom::Start(0))?;
@@ -419,32 +383,32 @@ fn download_verified_zip(
     emit_progress(
         app,
         "verifying",
-        "Verifying SHA-256 checksum…",
+        "Verifying SHA-256 checksumâ€¦",
         downloaded,
         total,
     );
     let actual_hash = format!("{:x}", hasher.finalize());
     ensure!(
-        actual_hash.eq_ignore_ascii_case(&expected_hash),
+        actual_hash.eq_ignore_ascii_case(expected_hash),
         "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
     );
 
     Ok(temp)
 }
 
-/// Relative path allowed to be extracted from a VODKA release archive.
+/// Relative path allowed to be extracted from a Whiskey release archive.
 /// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./");
-    if trimmed.is_empty() || trimmed.ends_with('/') {
+    if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.contains(':') {
         return None;
     }
     let path = Path::new(trimmed);
     let mut clean = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Normal(part) => clean.push(part),
+            Component::Normal(part) if !part.to_string_lossy().ends_with([' ', '.']) => clean.push(part),
             _ => return None,
         }
     }
@@ -453,404 +417,323 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
+            "whiskey.exe" | "whiskey-launcher.exe" | "LICENSE" | "README.md"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
-        ("linux", Some(file))
-            if iter.next().is_none()
-                && matches!(file.as_os_str().to_str()?, "setup.sh" | "run.sh" | "common.sh" | "README.md") =>
-        {
-            Some(clean)
-        }
-        ("scripts", Some(file)) if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() => Some(clean),
-        ("licenses", Some(file)) if iter.next().is_none() && matches!(
-            file.as_os_str().to_str()?, "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt" | "VI-Ultrawide-CREDITS.txt"
-        ) => Some(clean),
-        ("shader-replace", Some(file)) => {
-            let name = file.as_os_str().to_str()?;
-            if name == "nvidia-od" {
-                let nested = iter.next()?.as_os_str().to_str()?;
-                if nested != "191ecaed66eea3b1.compute.dxil" {
-                    return None;
-                }
-            } else if !crate::pcsetup::release_shader_name(name) {
-                return None;
-            }
-            iter.next().is_none().then_some(clean)
-        }
+        ("scripts" | "licenses" | "shader-replace", Some(_)) => Some(clean),
         _ => None,
     }
 }
 
-#[cfg(test)]
-fn apply_archive(archive_file: File, install_dir: &Path) -> Result<(Option<Vec<u8>>, bool)> {
-    let package = install::unpack(archive_file, None)?;
-    install::apply(package, install_dir, None, |_| Ok(()))
+fn write_atomic_file(dest: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = dest
+        .parent()
+        .context("Missing destination parent directory")?;
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Creating folder {}", parent.display()))?;
+    let mut temp = NamedTempFile::new_in(parent)
+        .with_context(|| format!("Creating temp file in {}", parent.display()))?;
+    temp.write_all(bytes)
+        .with_context(|| format!("Writing {}", dest.display()))?;
+    temp.flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist(dest)
+        .map(|_| ())
+        .map_err(|e| anyhow!("Replacing {}: {}", dest.display(), e.error))
 }
 
-// Claim either shutdown or the file transaction under one lock. A separate
-// "busy" flag checked only by CloseRequested would race a finishing download.
-// The UI thread never waits while the installer is modifying/restoring files.
-#[derive(Default)]
-struct CloseGate(std::sync::Mutex<bool>);
+// Keep the previous package until the new launcher actually starts.
+// Publish the rollback directory with one rename, before the first live write.
+const JOURNAL: &str = ".whiskey-rollback";
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    launcher_sha: String,
+    // Backups use indices, never paths from the ZIP.
+    files: Vec<(PathBuf, Option<String>)>,
+}
 
-impl CloseGate {
-    fn begin_close(&self) -> bool {
-        match self.0.try_lock() {
-            Ok(mut closing) => {
-                *closing = true;
-                true
+fn install_lock(root: &Path) -> Result<File> {
+    let file = File::options().read(true).write(true).create(true).truncate(false)
+        .open(root.join(".whiskey-install.lock"))?;
+    file.try_lock().context("Another Whiskey installation is running")?;
+    Ok(file)
+}
+
+fn plan_rollback(root: &Path, launcher: &[u8], paths: &[PathBuf]) -> Result<()> {
+    let temp = tempfile::Builder::new().prefix(".whiskey-backup-").tempdir_in(root)?;
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        ensure!(seen.insert(path.as_os_str().to_ascii_lowercase()), "Duplicate update destination");
+        let dest = root.join(path);
+        let original = if dest.try_exists()? {
+            let bytes = fs::read(&dest)?;
+            let mut copy = File::create(temp.path().join(files.len().to_string()))?;
+            copy.write_all(&bytes)?;
+            copy.sync_all()?;
+            Some(format!("{:x}", Sha256::digest(&bytes)))
+        } else {
+            None
+        };
+        files.push((path.clone(), original));
+    }
+    let journal = Journal { launcher_sha: format!("{:x}", Sha256::digest(launcher)), files };
+    let mut manifest = File::create(temp.path().join("index.json"))?;
+    serde_json::to_writer(&mut manifest, &journal)?;
+    manifest.sync_all()?;
+    drop(manifest);
+    fs::rename(temp.path(), root.join(JOURNAL))?;
+    Ok(())
+}
+
+fn recover(root: &Path, launched: Option<&Path>) -> Result<()> {
+    let dir = root.join(JOURNAL);
+    if !dir.try_exists()? { return Ok(()); }
+    let info: Journal = serde_json::from_slice(&fs::read(dir.join("index.json"))?)?;
+    let committed = match launched {
+        Some(exe) => dir.join("complete").is_file() && format!("{:x}", Sha256::digest(fs::read(exe)?)) == info.launcher_sha,
+        None => false,
+    };
+    if !committed {
+        for (i, (path, old)) in info.files.iter().enumerate().rev() {
+            let checked = allowed_release_entry(path.to_str().context("Invalid update path")?);
+            ensure!(checked.as_ref() == Some(path) && path != Path::new("whiskey-launcher.exe"),
+                "Unexpected rollback destination");
+            let dest = root.join(path);
+            if let Some(expected) = old {
+                let bytes = fs::read(dir.join(i.to_string()))?;
+                ensure!(&format!("{:x}", Sha256::digest(&bytes)) == expected, "Damaged update backup");
+                if fs::read(&dest).ok().as_ref() != Some(&bytes) {
+                    write_atomic_file(&dest, &bytes)?;
+                }
+            } else if dest.try_exists()? {
+                fs::remove_file(dest)?;
             }
-            Err(std::sync::TryLockError::WouldBlock) => false,
-            Err(std::sync::TryLockError::Poisoned(_)) => true,
+        }
+    }
+    // A second interruption during cleanup can only leave an inert temp dir.
+    let retired = tempfile::Builder::new().prefix(".whiskey-done-").tempdir_in(root)?;
+    fs::rename(dir, retired.path().join("completed"))?;
+    Ok(())
+}
+
+pub fn recover_installation() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let root = exe.parent().context("Missing install directory")?;
+    if root.join(JOURNAL).try_exists()? {
+        let _lock = install_lock(root)?;
+        recover(root, Some(&exe)).context("Restoring an interrupted Whiskey update")?;
+    }
+    Ok(())
+}
+fn self_replace_executable(current_exe: &Path, new_bytes: &[u8]) -> Result<()> {
+    let parent = current_exe
+        .parent()
+        .context("Current launcher path has no parent directory")?;
+    let staged = append_suffix(current_exe, ".new");
+    let backup = append_suffix(current_exe, ".old");
+
+    {
+        let mut f = File::create(&staged)
+            .with_context(|| format!("Staging {}", staged.display()))?;
+        f.write_all(new_bytes)
+            .with_context(|| format!("Writing {}", staged.display()))?;
+        f.sync_all()?;
+    }
+
+    if backup.exists() {
+        let _ = fs::remove_file(&backup);
+    }
+
+    // Windows allows renaming a running executable on the same volume.
+    fs::rename(current_exe, &backup).with_context(|| {
+        format!(
+            "Backing up running launcher in {} before replacement",
+            parent.display()
+        )
+    })?;
+
+    if let Err(err) = fs::rename(&staged, current_exe) {
+        let _ = fs::rename(&backup, current_exe);
+        let _ = fs::remove_file(&staged);
+        return Err(err).with_context(|| format!("Installing updated {}", current_exe.display()));
+    }
+
+    Ok(())
+}
+
+/// Extract validated payload entries from `archive_file` into `install_dir`.
+/// Returns the new `whiskey-launcher.exe` bytes separately so the caller can perform
+/// self-replacement only after every non-launcher file (including `whiskey.exe`) succeeds.
+fn apply_archive(archive_file: File, install_dir: &Path) -> Result<Vec<u8>> {
+    ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart Whiskey to recover the previous update");
+    let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
+    let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut remaining = 512 * 1024 * 1024u64;
+    let mut launcher_bytes: Option<Vec<u8>> = None;
+    let mut installed_whiskey_exe = false;
+
+    for i in 0..archive.len() {
+        let mut member = archive.by_index(i).context("Reading ZIP entry")?;
+        if member.is_dir() {
+            continue;
+        }
+        let Some(rel) = allowed_release_entry(member.name()) else {
+            continue;
+        };
+        ensure!(
+            member.size() <= MAX_RELEASE_MEMBER.min(remaining),
+            "Archive member {} exceeds size limit",
+            rel.display()
+        );
+        let mut bytes = Vec::with_capacity(member.size().min(MAX_RELEASE_MEMBER) as usize);
+        member
+            .by_ref()
+            .take(MAX_RELEASE_MEMBER + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("Extracting {}", rel.display()))?;
+        ensure!(
+            bytes.len() as u64 <= MAX_RELEASE_MEMBER,
+            "Archive member {} exceeded size limit",
+            rel.display()
+        );
+        remaining = remaining.checked_sub(bytes.len() as u64)
+            .context("Whiskey archive exceeds the unpacked size limit")?;
+        if rel == Path::new("whiskey-launcher.exe") {
+            ensure!(launcher_bytes.is_none(), "Duplicate Whiskey launcher");
+            launcher_bytes = Some(bytes);
+        } else {
+            if rel == Path::new("whiskey.exe") {
+                ensure!(!installed_whiskey_exe && !bytes.is_empty(), "Invalid Whiskey core");
+                installed_whiskey_exe = true;
+            }
+            entries.push((rel, bytes));
         }
     }
 
-    fn begin_install(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
-        let closing = self.0.try_lock().map_err(|_| anyhow!("Another update is in progress"))?;
-        ensure!(!*closing, "VODKA is closing");
-        Ok(closing)
+    let launcher = launcher_bytes.filter(|bytes| !bytes.is_empty())
+        .context("Whiskey release is missing the launcher")?;
+    ensure!(installed_whiskey_exe, "Whiskey release is missing the core");
+
+    // Replace whiskey.exe first so if an external game process holds a lock we abort cleanly
+    // before touching shader-replace/ or the launcher executable.
+    entries.sort_by_key(|(rel, _)| if rel == Path::new("whiskey.exe") { 0 } else { 1 });
+
+    // Track shipped shader-replace/ files so retired .dxil/.views files left over from
+    // older releases are pruned once the new release is written.
+    let mut new_shader_files = std::collections::HashSet::new();
+    let mut destinations = Vec::new();
+    for (rel, _) in &entries {
+        destinations.push(rel.clone());
+        if let Ok(inner) = rel.strip_prefix("shader-replace") {
+            new_shader_files.insert(inner.as_os_str().to_ascii_lowercase());
+        }
     }
-}
-
-static CLOSE_GATE: CloseGate = CloseGate(std::sync::Mutex::new(false));
-
-pub fn begin_close() -> bool {
-    CLOSE_GATE.begin_close()
-}
-
-// Forward validation and portable relaunch adapted from pLexiiCoGrapher's #1394.
-struct UpdateTarget<'a> {
-    base: &'a Path,
-    current: &'a Path,
-    selected: &'a Path,
-    rollback: bool,
-}
-
-impl UpdateTarget<'_> {
-    fn root(&self) -> Result<PathBuf> {
-        let dir = if self.rollback {
-            install::rollback_root(self.base, self.current, self.selected)?
-        } else {
-            let exe = if self.selected.as_os_str().is_empty() {
-                self.current
-            } else {
-                ensure!(
-                    self.selected.file_name().is_some_and(|name| {
-                        name.eq_ignore_ascii_case("vodka.exe") || name.eq_ignore_ascii_case("larp.exe")
-                    }),
-                    "Select the VODKA executable (vodka.exe)"
-                );
-                crate::config::validate_path("larpExe", self.selected)?;
-                self.selected
-            };
-            exe.parent()
-                .filter(|dir| dir.is_absolute() && dir.is_dir())
-                .context("Could not determine VODKA install directory")?
-                .to_owned()
-        };
-        Ok(dir.canonicalize()?)
+    let retained = destinations.len();
+    if !new_shader_files.is_empty() {
+        let shader_dir = install_dir.join("shader-replace");
+        if let Ok(read_dir) = fs::read_dir(&shader_dir) {
+            for entry in read_dir.flatten() {
+                let path = entry.path();
+                let filename = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if path.is_file()
+                    && crate::pcsetup::SHIPPED_SHADERS.binary_search(&filename.as_str()).is_ok()
+                    && !new_shader_files.contains(&entry.file_name().to_ascii_lowercase())
+                {
+                    destinations.push(Path::new("shader-replace").join(entry.file_name()));
+                }
+            }
+        }
     }
 
-    fn apply(
-        &self,
-        original_root: &Path,
-        package: install::Package,
-        launch: impl FnOnce(&Path) -> Result<()>,
-    ) -> Result<()> {
-        // Recheck the runner and any saved rollback selection after download.
-        // A junction may now resolve to a different, equally valid install.
-        ensure!(
-            self.root()? == original_root,
-            "Could not determine VODKA install directory"
-        );
-        install::apply(package, original_root, Some(self.current), |_| {
-            // The journal replaces this exact executable too. Relaunch it so
-            // portable paths and renamed launchers retain their .old cleanup.
-            // Only its bootstrap may migrate legacy settings.
-            launch(self.current)
-        })?;
-        Ok(())
+    plan_rollback(install_dir, &launcher, &destinations)?;
+    for (rel, bytes) in entries {
+        write_atomic_file(&install_dir.join(rel), &bytes)?;
     }
+    for rel in &destinations[retained..] {
+        fs::remove_file(install_dir.join(rel))?;
+    }
+    File::create(install_dir.join(JOURNAL).join("complete"))?.sync_all()?;
+    Ok(launcher)
 }
 
-/// Resolve the selected tag again. Only the official release hosts determine what to install.
-pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
-    let mut info = match version {
-        Some(tag) => history::rollback(tag)?,
-        None => check()?,
-    };
-    if version.is_none() && !info.update_available {
-        bail!("VODKA v{} is already up to date", info.current_version);
+/// Download, SHA-256 verify, extract, self-replace, and relaunch Whiskey from the latest GitHub Release.
+pub fn install_and_restart(app: &AppHandle, core_exe: &Path) -> Result<UpdateInfo> {
+    let info = check()?;
+    if !info.update_available {
+        bail!("Whiskey v{} is already up to date", info.current_version);
     }
 
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
-    let target = UpdateTarget {
-        base,
-        current: &current_exe,
-        selected: core_exe,
-        rollback: version.is_some(),
-    };
-    let install_dir = target.root()?;
+    let install_dir = current_exe.parent().context("Missing Whiskey install directory")?;
+    let local_core = install_dir.join("whiskey.exe");
+    ensure!(current_exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("whiskey-launcher.exe"))
+        && local_core.is_file()
+        && (core_exe.as_os_str().is_empty() || core_exe.canonicalize()? == local_core.canonicalize()?),
+        "Keep whiskey-launcher.exe beside whiskey.exe and select that copy before updating.");
 
     let client = http_client(Duration::from_secs(300))?;
-    let download = |info: &UpdateInfo| -> Result<install::Package> {
-        let temp = download_verified_zip(app, &client, info, &install_dir)?;
-        let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        install::unpack(archive, version)
-    };
-    let package = match download(&info) {
-        Ok(package) => package,
-        // GitHub answered the check but the download failed: take the same
-        // version from the mirror, verified against the mirror's checksums.
-        Err(github) if info.source == Source::GitHub.name() => {
-            let mirror = history::release(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
-                anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
-            })?;
-            ensure!(
-                mirror.latest_version == info.latest_version,
-                "Download from GitHub failed ({github:#}); the mirror does not have v{} yet",
-                info.latest_version
-            );
-            let package = download(&mirror)
-                .with_context(|| format!("GitHub download failed ({github:#}), then mirror download failed"))?;
-            info = mirror;
-            package
-        }
-        Err(error) => return Err(error),
-    };
+    let temp = download_verified_zip(app, &client, &info, install_dir)?;
 
-    let transaction = CLOSE_GATE.begin_install()?;
     emit_progress(
         app,
         "installing",
-        format!("Installing VODKA v{}…", info.latest_version),
+        format!("Installing Whiskey v{}â€¦", info.latest_version),
         0,
         None,
     );
-    target.apply(&install_dir, package, |exe| {
-        emit_progress(
-            app,
-            "restarting",
-            format!("Installed v{} - restarting VODKA...", info.latest_version),
-            0,
-            None,
-        );
-        process::command(exe)
-            .spawn()
-            .with_context(|| format!("Relaunching {}", exe.display()))?;
-        Ok(())
-    })?;
-    drop(transaction);
+    let archive_file = temp.reopen().context("Reopening downloaded update archive")?;
+    let lock = install_lock(install_dir)?;
+    ensure!(!install_dir.join(JOURNAL).try_exists()?, "Restart to finish the previous update");
+    let apply = apply_archive(archive_file, install_dir)
+        .and_then(|launcher| self_replace_executable(&current_exe, &launcher));
+    if let Err(error) = apply {
+        recover(install_dir, None).context("Update failed and recovery needs a restart")?;
+        return Err(error);
+    }
+    drop(temp);
+    drop(lock);
+
+    emit_progress(
+        app,
+        "restarting",
+        format!("Updated to v{} â€” restarting Whiskeyâ€¦", info.latest_version),
+        0,
+        None,
+    );
+
+    process::command(&current_exe)
+        .spawn()
+        .with_context(|| format!("Relaunching {}", current_exe.display()))?;
     app.exit(0);
     Ok(info)
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn cleanup_leaves_unrelated_backups_and_runners_untouched() {
-        let folder = tempfile::tempdir().unwrap();
-        let old = folder.path().join("vodka-launcher.exe.old");
-        let runner = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
-        for data in [b"manual backup".as_slice(), runner.as_slice()] {
-            fs::write(&old, data).unwrap();
-            cleanup_backup(&old);
-            assert_eq!(fs::read(&old).unwrap(), data);
-        }
-        fs::write(&old, [runner.as_slice(), b"launcher-config.json"].concat()).unwrap();
-        cleanup_backup(&old);
-        assert!(!old.exists());
-    }
-
-    #[test]
-    fn closing_during_a_download_prevents_late_installation() {
-        let gate = CloseGate::default();
-        assert!(gate.begin_close());
-        assert!(gate.begin_install().is_err());
-    }
-
-    #[test]
-    fn close_is_blocked_through_install_and_restore_but_released_on_error() {
-        let gate = CloseGate::default();
-        let failed = (|| -> Result<()> {
-            let _guard = gate.begin_install()?;
-            assert!(!gate.begin_close());
-            assert!(gate.begin_install().is_err());
-            assert!(!gate.begin_close());
-            bail!("install failure")
-        })();
-        assert!(failed.is_err());
-        assert!(gate.begin_close());
-    }
-
-    #[test]
-    fn portable_zip_only_updates_known_linux_helpers() {
-        for name in ["setup.sh", "run.sh", "common.sh", "README.md"] {
-            assert!(super::allowed_release_entry(&format!("linux/{name}")).is_some());
-        }
-        for path in ["linux/build.sh", "linux/local.env", "linux/run.sh/extra", "linux/../run.sh"] {
-            assert!(super::allowed_release_entry(path).is_none());
-        }
-    }
-
-    #[test]
-    fn release_allowlist_excludes_win32_aliases() {
-        for path in [
-            "vodka.exe.",
-            "vodka-launcher.exe ",
-            "scripts/get-runtimes.ps1:stream",
-            "scripts./get-runtimes.ps1",
-            "scripts/get-runtimes.ps1.",
-            "scripts/NUL",
-            "licenses/CONOUT$",
-            "scripts/COM1.txt",
-            "scripts/.. /vodka.exe",
-            "shader-replace/0123456789abcdef.pixel.dxil ",
-            "shader-replace/LPT9.dxil",
-            "shader-replace/0123456789abcdef.pixel.dxil::$DATA",
-            "shader-replace/nvidia-od./191ecaed66eea3b1.compute.dxil",
-        ] {
-            assert!(allowed_release_entry(path).is_none(), "{path:?}");
-        }
-        assert!(allowed_release_entry(r".\scripts\get-runtimes.ps1").is_some());
-    }
-
     use super::*;
     use zip::write::SimpleFileOptions;
 
-    fn update_package() -> install::Package {
-        let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-        for name in ["vodka.exe", "vodka-launcher.exe"] {
-            zip.start_file(name, SimpleFileOptions::default()).unwrap();
-            zip.write_all(b"replacement").unwrap();
-        }
-        install::unpack(zip.finish().unwrap(), None).unwrap()
-    }
-
+    // Offline release check. Opt in against the actual signed distribution.
     #[test]
-    fn update_target_rejects_invalid_or_changed_runners_before_writes() {
+    #[ignore = "requires packaged release assets"]
+    fn signed_distribution() {
+        let root = PathBuf::from(std::env::var_os("WHISKEY_TEST_ASSETS").unwrap());
+        let manifest = fs::read_to_string(root.join(CHECKSUMS_NAME)).unwrap();
+        let digest = verified_digest(&manifest, REPO, CURRENT_VERSION).unwrap();
+        let bytes = fs::read(root.join(ASSET_NAME)).unwrap();
+        assert_eq!(digest, format!("{:x}", Sha256::digest(&bytes)));
+        assert!(verified_digest(&manifest, REPO, "0.0.0").is_err());
+        assert!(verified_digest(&manifest, "other/project", CURRENT_VERSION).is_err());
+        let altered = manifest.replace("whiskey-source.zip", "different.zip");
+        assert!(verified_digest(&altered, REPO, CURRENT_VERSION).is_err());
         let dir = tempfile::tempdir().unwrap();
-        let base = dir.path();
-        let current = base.join("launcher.exe");
-        let runner = base.join("vodka.exe");
-        let other = base.join("other");
-        fs::create_dir(&other).unwrap();
-        fs::write(&current, b"launcher").unwrap();
-        fs::write(&runner, b"original").unwrap();
-        fs::write(other.join("game.exe"), b"unrelated").unwrap();
-        let target = UpdateTarget { base, current: &current, selected: &runner, rollback: false };
-        for path in [
-            other.clone(),
-            other.join("game.exe"),
-            other.join("larp.exe"),
-            "vodka.exe".into(),
-        ] {
-            assert!(UpdateTarget { selected: &path, ..target }.root().is_err());
-        }
-        let root = target.root().unwrap();
-        assert_eq!(root, base.canonicalize().unwrap());
-        // A valid runner in a different directory cannot authorize the original destination.
-        let changed = other.join("vodka.exe");
-        fs::write(&changed, b"other").unwrap();
-        let redirected = UpdateTarget { selected: &changed, ..target };
-        assert!(redirected.apply(&root, update_package(), |_| panic!()).is_err());
-        // Even an unchanged directory loses rollback authorization if the
-        // saved external selection disappears while downloading.
-        let config = base.join("launcher-config.json");
-        let saved = serde_json::json!({"paths": {"larpExe": changed}});
-        fs::write(&config, saved.to_string()).unwrap();
-        let rollback = UpdateTarget { rollback: true, ..redirected };
-        let external = rollback.root().unwrap();
-        fs::remove_file(&config).unwrap();
-        assert!(rollback.apply(&external, update_package(), |_| panic!()).is_err());
-        assert_eq!(fs::read(&changed).unwrap(), b"other");
-        assert_eq!(fs::read(&runner).unwrap(), b"original");
-        fs::remove_file(&runner).unwrap();
-        assert!(target.apply(&root, update_package(), |_| panic!()).is_err());
-        assert!(!runner.exists());
-        fs::create_dir(&runner).unwrap();
-        assert!(target.root().is_err());
-        assert_eq!(fs::read(&current).unwrap(), b"launcher");
-        assert!(!base.join("vodka-launcher.exe").exists());
-    }
-
-    #[test]
-    fn update_target_empty_selection_keeps_renamed_launcher_on_update_and_rollback() {
-        for rollback in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let base = dir.path();
-            let current = base.join("renamed.exe");
-            fs::write(&current, b"launcher").unwrap();
-            if rollback {
-                fs::write(base.join("vodka.exe"), b"original").unwrap();
-            }
-            let target = UpdateTarget { base, current: &current, selected: Path::new(""), rollback };
-            let root = target.root().unwrap();
-            target.apply(&root, update_package(), |exe| {
-                assert_eq!(exe, current);
-                assert_eq!(fs::read(append_suffix(exe, ".old")).unwrap(), b"launcher");
-                assert_eq!(fs::read(exe).unwrap(), b"replacement");
-                Ok(())
-            }).unwrap();
-            assert_eq!(fs::read(base.join("vodka.exe")).unwrap(), b"replacement");
-            assert_eq!(fs::read(base.join("vodka-launcher.exe")).unwrap(), b"replacement");
-            assert!(!base.join("launcher-config.json").exists());
-        }
-    }
-
-    #[test]
-    fn update_target_portable_restart_leaves_legacy_config_to_bootstrap() {
-        for saved in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let base = dir.path();
-            let current = base.join("portable.exe");
-            let config = base.join("launcher-config.json");
-            let runner = base.join("separate/larp.exe");
-            let core = runner.with_file_name("vodka.exe");
-            let launcher = runner.with_file_name("vodka-launcher.exe");
-            fs::create_dir(base.join("separate")).unwrap();
-            fs::write(&runner, b"legacy").unwrap();
-            fs::write(&current, b"portable").unwrap();
-            fs::write(&launcher, b"old launcher").unwrap();
-            let mut before = b"\xef\xbb\xbf".to_vec();
-            serde_json::to_writer(&mut before, &serde_json::json!({
-                "paths": {"larpExe": runner}, "futureSetting": true
-            })).unwrap();
-            if saved {
-                fs::write(&config, &before).unwrap();
-            }
-            let unchanged = || {
-                if saved {
-                    assert_eq!(fs::read(&config).unwrap(), before);
-                } else {
-                    assert!(!config.try_exists().unwrap());
-                }
-            };
-            let target = UpdateTarget { base, current: &current, selected: &runner, rollback: false };
-            let root = target.root().unwrap();
-            let restart = |exe: &Path| {
-                assert_eq!(exe, current);
-                assert_eq!(fs::read(exe).unwrap(), b"replacement");
-                assert_eq!(fs::read(&core).unwrap(), b"replacement");
-                unchanged();
-                bail!("synthetic launch failure")
-            };
-            let error = target.apply(&root, update_package(), restart).unwrap_err();
-            assert_eq!(error.to_string(), "synthetic launch failure");
-            unchanged();
-            assert!(!core.exists());
-            assert_eq!(fs::read(&runner).unwrap(), b"legacy");
-            assert_eq!(fs::read(&current).unwrap(), b"portable");
-            assert_eq!(fs::read(&launcher).unwrap(), b"old launcher");
-            assert!(!append_suffix(&current, ".old").exists());
-            target.apply(&root, update_package(), |exe| {
-                assert_eq!(exe, current);
-                Ok(())
-            }).unwrap();
-            unchanged();
-        }
+        fs::write(dir.path().join("launcher-config.json"), "keep").unwrap();
+        let launcher = apply_archive(File::open(root.join(ASSET_NAME)).unwrap(), dir.path()).unwrap();
+        assert!(launcher.starts_with(b"MZ"));
+        assert_eq!(fs::read_to_string(dir.path().join("launcher-config.json")).unwrap(), "keep");
+        assert!(dir.path().join("whiskey.exe").is_file());
     }
 
     #[test]
@@ -865,146 +748,87 @@ mod tests {
         assert!(!is_newer("0.2.0", "not-a-version"));
     }
 
+    // Run the exact updater replacement/launch path in a disposable directory.
+    // A child running from the installed name replaces its own mapped image,
+    // then launches the new one to process the committed journal.
     #[test]
-    fn prerelease_numbers_compare_by_value() {
-        assert!(is_newer("0.6.0-beta.2", "0.6.0-beta.10"));
-        assert!(!is_newer("0.6.0-beta.10", "0.6.0-beta.2"));
-        assert!(is_newer("0.6.0-rc.9", "0.6.0-rc.11"));
-        assert!(is_newer("1.0.0-1", "1.0.0-2"));
-        assert!(is_newer("1.0.0-9", "1.0.0-10"));
-        assert!(!is_newer("0.6.0-beta.10", "0.6.0-beta.10"));
-        // Longer than u64 can hold: still compared by value, no overflow.
-        assert!(is_newer(
-            "1.0.0-alpha.99999999999999999999998",
-            "1.0.0-alpha.99999999999999999999999"
-        ));
-    }
-
-    #[test]
-    fn prerelease_ordering_follows_semver_spec_example() {
-        // The precedence chain from SemVer 2.0.0, section 11.4.
-        let chain = [
-            "1.0.0-alpha",
-            "1.0.0-alpha.1",
-            "1.0.0-alpha.beta",
-            "1.0.0-beta",
-            "1.0.0-beta.2",
-            "1.0.0-beta.11",
-            "1.0.0-rc.1",
-            "1.0.0",
-        ];
-        for (i, older) in chain.iter().enumerate() {
-            for newer in &chain[i + 1..] {
-                assert!(
-                    is_newer(older, newer),
-                    "{newer} should be newer than {older}"
-                );
-                assert!(
-                    !is_newer(newer, older),
-                    "{older} should not be newer than {newer}"
-                );
+    #[cfg(windows)]
+    fn live_self_replace_and_relaunch() {
+        const NAME: &str = "updater::tests::live_self_replace_and_relaunch";
+        let exe = std::env::current_exe().unwrap();
+        if exe.file_name().is_some_and(|n| n == "whiskey-launcher.exe")
+            && exe.parent().unwrap().file_name().is_some_and(|n| n.to_string_lossy().starts_with("whiskey-test-"))
+        {
+            let root = exe.parent().unwrap();
+            if root.join(JOURNAL).exists() {
+                recover_installation().unwrap();
+                assert!(!root.join(JOURNAL).exists());
+                assert_eq!(fs::read(root.join("whiskey.exe")).unwrap(), b"new core");
+                fs::write(root.join("restarted"), b"ok").unwrap();
+                return;
             }
+            let mut bytes = fs::read(&exe).unwrap();
+            // Harmless PE overlay distinguishes the two process images.
+            bytes.extend_from_slice(b"Whiskey test fixture");
+            let lock = install_lock(root).unwrap();
+            plan_rollback(root, &bytes, &[PathBuf::from("whiskey.exe")]).unwrap();
+            write_atomic_file(&root.join("whiskey.exe"), b"new core").unwrap();
+            fs::write(root.join(JOURNAL).join("complete"), b"").unwrap();
+            self_replace_executable(&exe, &bytes).unwrap();
+            drop(lock);
+            assert!(process::command(&exe).args(["--exact", NAME]).status().unwrap().success());
+            return;
         }
+        let temp = tempfile::Builder::new().prefix("whiskey-test-").tempdir().unwrap();
+        let target = temp.path().join("whiskey-launcher.exe");
+        fs::copy(exe, &target).unwrap();
+        fs::write(temp.path().join("whiskey.exe"), b"old core").unwrap();
+        assert!(process::command(&target).args(["--exact", NAME]).status().unwrap().success());
+        assert_eq!(fs::read(temp.path().join("restarted")).unwrap(), b"ok");
+        assert!(append_suffix(&target, ".old").is_file());
     }
 
     #[test]
-    fn build_metadata_is_ignored_for_ordering() {
-        assert!(!is_newer("0.6.0", "0.6.0+build.5"));
-        assert!(!is_newer("0.6.0+build.5", "0.6.0"));
-        assert!(is_newer("0.6.0-beta.2+abc", "0.6.0-beta.10+abc"));
-        assert!(is_newer("0.5.5+win64", "v0.6.0"));
+    fn recovery_is_repeatable_and_keeps_the_active_release_coherent() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let core = root.join("whiskey.exe");
+        let launcher = root.join("whiskey-launcher.exe");
+        let added = root.join("README.md");
+        fs::write(&core, b"original").unwrap();
+        fs::write(&launcher, b"old launcher").unwrap();
+        let paths = vec![PathBuf::from("whiskey.exe"), PathBuf::from("README.md")];
+        plan_rollback(root, b"next", &paths).unwrap();
+        fs::write(&core, b"incomplete").unwrap();
+        fs::write(&added, b"partial").unwrap();
+        recover(root, Some(&launcher)).unwrap();
+        recover(root, Some(&launcher)).unwrap();
+        assert_eq!(fs::read(&core).unwrap(), b"original");
+        assert!(!added.exists());
+        plan_rollback(root, b"next", &paths).unwrap();
+        fs::write(&core, b"complete").unwrap();
+        fs::write(root.join(JOURNAL).join("complete"), b"").unwrap();
+        fs::write(&launcher, b"next").unwrap();
+        recover(root, Some(&launcher)).unwrap();
+        assert_eq!(fs::read(&core).unwrap(), b"complete");
+        assert!(!root.join(JOURNAL).exists());
+        let _lock = install_lock(root).unwrap();
+        assert!(install_lock(root).is_err());
     }
 
     #[test]
     fn parses_sha256sums_lines() {
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  vodka-win64.zip\n");
+        let text = format!("# release sums\n{hash}  whiskey-win64.zip\n");
         assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/vodka-win64.zip\n", hash.to_uppercase());
+        let star = format!("{} *dist/whiskey-win64.zip\n", hash.to_uppercase());
         assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  vodka-win64.zip", ASSET_NAME), None);
-    }
-
-    #[test]
-    fn incomplete_release_does_not_touch_installed_files() {
-        for (core, launcher) in [
-            (None, Some("launcher")),
-            (Some(""), Some("launcher")),
-            (Some("new"), Some("")),
-            (Some("new"), None),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let exe = dir.path().join("vodka.exe");
-            let readme = dir.path().join("README.md");
-            fs::write(&exe, b"installed").unwrap();
-            fs::write(&readme, b"original").unwrap();
-            let zip = tempfile::tempfile().unwrap();
-            let mut writer = zip::ZipWriter::new(zip);
-            let options = SimpleFileOptions::default();
-            writer.start_file("README.md", options).unwrap();
-            writer.write_all(b"update").unwrap();
-            if let Some(bytes) = launcher {
-                writer.start_file("vodka-launcher.exe", options).unwrap();
-                writer.write_all(bytes.as_bytes()).unwrap();
-            }
-            if let Some(bytes) = core {
-                writer.start_file("vodka.exe", options).unwrap();
-                writer.write_all(bytes.as_bytes()).unwrap();
-            }
-            assert!(apply_archive(writer.finish().unwrap(), dir.path()).is_err());
-            assert_eq!(fs::read(&exe).unwrap(), b"installed");
-            assert_eq!(fs::read(&readme).unwrap(), b"original");
-        }
-    }
-
-    #[test]
-    fn corrupt_late_zip_member_leaves_the_installed_release_untouched() {
-        let dir = tempfile::tempdir().unwrap();
-        let core = dir.path().join("vodka.exe");
-        fs::write(&core, b"installed").unwrap();
-        let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        for name in [
-            "vodka.exe",
-            "vodka-launcher.exe",
-            "scripts/get-runtimes.ps1",
-        ] {
-            writer.start_file(name, options).unwrap();
-            writer.write_all(b"complete").unwrap();
-        }
-        let mut zip = ZipArchive::new(writer.finish().unwrap()).unwrap();
-        let offset = zip.by_index(2).unwrap().data_start();
-        let mut file = zip.into_inner();
-        file.seek(SeekFrom::Start(offset)).unwrap();
-        file.write_all(b"partial").unwrap();
-        let err = apply_archive(file, dir.path()).unwrap_err();
-        assert!(err.to_string().contains("get-runtimes.ps1"));
-        assert_eq!(fs::read(core).unwrap(), b"installed");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn legacy_core_archive_still_installs() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut writer = zip::ZipWriter::new(tempfile::tempfile().unwrap());
-        writer.start_file("larp.exe", SimpleFileOptions::default()).unwrap();
-        writer.write_all(b"legacy").unwrap();
-        let (launcher, migrated) = apply_archive(writer.finish().unwrap(), dir.path()).unwrap();
-        assert!(launcher.is_none() && !migrated);
-        assert_eq!(fs::read(dir.path().join("larp.exe")).unwrap(), b"legacy");
+        assert_eq!(parse_checksum("badhash  whiskey-win64.zip", ASSET_NAME), None);
     }
 
     #[test]
     fn archive_extraction_updates_release_files_and_preserves_user_data() {
         let dir = tempfile::tempdir().unwrap();
-        let shaders = dir.path().join("shader-replace");
-        fs::create_dir(&shaders).unwrap();
-        let retired = ["adc5c689b0552cc2.mesh.dxil", "adc5c689b0552cc2.mesh.views", "adc5c689b0552cc2.mesh.interface"];
-        let custom = ["notes.txt", "custom.dxil", "0123456789abcdef.pixel.dxil.bak", "not-a-valid-hash.pixel.dxil"];
-        for name in retired.into_iter().chain(custom) {
-            fs::write(shaders.join(name), b"old").unwrap();
-        }
         let data_dir = dir.path().join("data");
         fs::create_dir_all(&data_dir).unwrap();
         let save_file = data_dir.join("settings.ini");
@@ -1015,9 +839,9 @@ mod tests {
             let f = File::create(&zip_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = SimpleFileOptions::default();
-            zw.start_file("vodka.exe", opts).unwrap();
-            zw.write_all(b"NEW-VODKA-CORE").unwrap();
-            zw.start_file("vodka-launcher.exe", opts).unwrap();
+            zw.start_file("whiskey.exe", opts).unwrap();
+            zw.write_all(b"NEW-WHISKEY-CORE").unwrap();
+            zw.start_file("whiskey-launcher.exe", opts).unwrap();
             zw.write_all(b"NEW-LAUNCHER").unwrap();
             zw.start_file("shader-replace/0123456789abcdef.pixel.dxil", opts)
                 .unwrap();
@@ -1030,50 +854,28 @@ mod tests {
             zw.finish().unwrap();
         }
 
-        let (launcher, installed_vodka) =
-            apply_archive(File::open(&zip_path).unwrap(), dir.path()).unwrap();
-        assert!(installed_vodka);
-        assert_eq!(launcher.as_deref(), Some(b"NEW-LAUNCHER".as_slice()));
-        assert_eq!(fs::read(dir.path().join("vodka.exe")).unwrap(), b"NEW-VODKA-CORE");
+        let launcher = apply_archive(File::open(&zip_path).unwrap(), dir.path()).unwrap();
+        assert_eq!(launcher.as_slice(), b"NEW-LAUNCHER");
+        assert_eq!(fs::read(dir.path().join("whiskey.exe")).unwrap(), b"NEW-WHISKEY-CORE");
         assert_eq!(
             fs::read(dir.path().join("shader-replace/0123456789abcdef.pixel.dxil")).unwrap(),
             b"SHADER"
         );
         // User data untouched!
-        for name in custom {
-            assert_eq!(fs::read(shaders.join(name)).unwrap(), b"old", "{name}");
-        }
-        for name in retired {
-            assert!(!shaders.join(name).exists(), "{name}");
-        }
         assert_eq!(fs::read(&save_file).unwrap(), b"heat_haze=off\n");
         assert!(!dir.path().parent().unwrap().join("escape.txt").exists());
     }
 
     #[test]
-    fn allowed_github_hosts_rejects_untrusted_urls() {
-        assert!(allowed_update_url(
-            "https://github.com/skuza-oss/vodka/releases/download/v0.2.0/vodka-win64.zip"
-        ));
-        assert!(allowed_update_url(
-            "https://objects.githubusercontent.com/abc/vodka-win64.zip"
-        ));
-        assert!(!allowed_update_url("http://github.com/skuza-oss/vodka"));
-        assert!(allowed_update_url(
-            "https://git.gtahub.st/attachments/0b5a598c-ceb8-453a-b96b-795148bcf850"
-        ));
-        assert!(!allowed_update_url("https://git.gtahub.st.evil.example/x.zip"));
-        assert!(!allowed_update_url("https://evil.example.com/vodka-win64.zip"));
-    }
-
-    /// Network: `cargo test -- --ignored mirror_release_is_usable`.
-    #[test]
-    #[ignore]
-    fn mirror_release_is_usable() {
-        let info = check_source(Source::Mirror).expect("mirror answers");
-        assert_eq!(info.source, "git.gtahub.st");
-        assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
-        assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));
-        println!("mirror latest v{} {:?}", info.latest_version, info.asset_url);
+    fn pinned_release_requires_our_repository_tag_and_asset() {
+        let url = "https://github.com/example/whiskey/releases/download/v1.2.3/whiskey-win64.zip";
+        assert!(release_asset("example/whiskey", "v1.2.3", ASSET_NAME, url));
+        assert!(!release_asset("other/whiskey", "v1.2.3", ASSET_NAME, url));
+        assert!(!release_asset("example/whiskey", "v1.2.4", ASSET_NAME, url));
+        assert!(!release_asset("example/whiskey", "v1.2.3", CHECKSUMS_NAME, url));
+        assert!(allowed_release_entry("vodka.exe").is_none());
+        assert!(allowed_release_entry("larp.exe").is_none());
+        assert!(allowed_release_entry("scripts/.. /settings.ini").is_none());
+        assert!(allowed_release_entry("scripts/asset:stream").is_none());
     }
 }

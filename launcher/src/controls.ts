@@ -1,14 +1,4 @@
-import type { Definition, LaunchOptions, PathCheckState, Paths, ProcessKind, SettingsTab } from './types'
-
-const requiredPaths: Record<ProcessKind, (keyof Paths)[]> = {
-  play: ['gameDir', 'larpExe', 'dataDir', 'cacheDir'],
-  shaders: ['gameDir', 'larpExe', 'cacheDir'],
-  profile: ['larpExe'],
-}
-
-export function pathsReady(kind: ProcessKind, states: Record<keyof Paths, PathCheckState>): boolean {
-  return requiredPaths[kind].every(key => states[key].state === 'ok')
-}
+import type { Definition, LaunchOptions, Paths, SettingsTab } from './types'
 
 export interface PathFieldMeta {
   key: keyof Paths
@@ -29,10 +19,10 @@ export const pathFields: PathFieldMeta[] = [
   },
   {
     key: 'larpExe',
-    label: 'VODKA Core (vodka.exe)',
-    shortLabel: 'vodka.exe',
+    label: 'Whiskey Core (whiskey.exe)',
+    shortLabel: 'whiskey.exe',
     ext: 'exe',
-    help: 'Path to vodka.exe',
+    help: 'Path to whiskey.exe',
   },
   {
     key: 'dataDir',
@@ -84,7 +74,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'console',
     label: 'Console Profile',
-    description: 'Series S uses less video memory. Series X shows more detail.',
+    description: 'Series S uses less VRAM and hits 60 FPS more easily; Series X uses higher console presets.',
     control: 'segmented',
     choices: [
       ['series-s', 'Series S'],
@@ -93,43 +83,26 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'useMfgUnlocker',
-    label: 'Frame generation unlocker',
-    description: 'Enables DLSS frame generation on RTX 20, 30 and 40 series cards.',
+    label: 'Built-in MFG-Unlocker',
+    description: 'Automatically unlocks native Streamline DLSS Frame Generation (2×–4×) on GeForce RTX 20/30/40 GPUs.',
     control: 'toggle',
   },
   {
     key: 'perfOverlay',
     label: 'Performance Overlay',
-    description: 'Press F9 to show FPS, frame time and video memory use.',
+    description: 'Shows frame time, FPS, and VRAM usage on screen (toggle anytime with F9).',
     control: 'toggle',
-  },
-  {
-    key: 'hidePipelineBanner',
-    label: 'Hide compilation progress',
-    description: 'Hides the progress bar. Compilation continues in the background.',
-    control: 'toggle',
-  },
-  {
-    key: 'dsInput',
-    label: 'PlayStation input',
-    description: 'Auto keeps your input overrides. Try SDL if your controller does not respond.',
-    control: 'select',
-    choices: [
-      ['auto', 'Auto'],
-      ['native', 'Native input'],
-      ['sdl', 'SDL'],
-    ],
   },
   {
     key: 'dsTriggers',
     label: 'DualSense Adaptive Triggers',
-    description: 'Feel resistance in the L2 and R2 triggers.',
+    description: 'Sends the game\'s own PS5 trigger effects to L2/R2 (gun resistance, the throttle notch in cars), with the PS5 rumble curve and the light bar. USB and Bluetooth; turns on by itself when a DualSense is connected.',
     control: 'toggle',
   },
   {
     key: 'dsTriggerStrength',
     label: 'Trigger Strength',
-    description: 'Adjusts trigger resistance.',
+    description: 'How stiff the adaptive triggers feel.',
     control: 'select',
     choices: [
       ['strong', 'Strong (PS5)'],
@@ -141,7 +114,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsLightbar',
     label: 'Light Bar',
-    description: 'Dynamic changes color with the game.',
+    description: 'Dynamic follows the game (police lights flash red and blue, as on PS5).',
     control: 'select',
     choices: [
       ['dynamic', 'Dynamic (game)'],
@@ -156,110 +129,69 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'dsHaptics',
     label: 'DualSense Haptics (USB)',
-    description: 'Connect by USB for detailed vibration effects.',
+    description: 'Plays the game\'s PS5 haptic effects on the controller\'s actuators. USB cable only; the controller speaker stays silent.',
     control: 'toggle',
   },
   {
     key: 'ultrawide',
     label: 'Ultrawide',
-    description: 'Fits the game and menus to a wide screen.',
+    description: 'Loads the bundled VI-Ultrawide mod by outcome: renders at your monitor\'s own resolution (21:9, 32:9) with the HUD and menus fitted to it. Options in ultrawide\\uw-options.ini.',
     control: 'toggle',
   },
   {
     key: 'allowTearing',
-    label: 'Allow tearing',
-    description: 'Reduces input delay. Turn off if you see horizontal lines.',
+    label: 'Allow Tearing (VRR / Low Latency)',
+    description: 'Uses DXGI tearing presents for lowest latency and G-SYNC/FreeSync. Turn Off if you see a horizontal tear line on non-VRR or hybrid laptop displays.',
     control: 'toggle',
   },
   {
     key: 'vsync',
     label: 'VSync',
-    description: 'Prevents screen tearing but can add input delay.',
-    control: 'toggle',
-  },
-  {
-    key: 'gameLanguage',
-    label: 'Game Language',
-    description: 'Changes game text and subtitles.',
-    control: 'select',
-    choices: [
-      ['auto', 'System Default'],
-      ['en-US', 'English'],
-      ['fr-FR', 'Français'],
-      ['de-DE', 'Deutsch'],
-      ['it-IT', 'Italiano'],
-      ['es-ES', 'Español (España)'],
-      ['es-MX', 'Español (Latinoamérica)'],
-      ['pt-BR', 'Português (Brasil)'],
-      ['pt-PT', 'Português (Portugal)'],
-      ['ru-RU', 'Русский'],
-      ['pl-PL', 'Polski'],
-      ['ko-KR', '한국어'],
-      ['zh-CN', '简体中文'],
-      ['zh-TW', '繁體中文'],
-    ],
-  },
-  {
-    key: 'autoMinimize',
-    label: 'Minimize Launcher While Playing',
-    description: 'Restores the launcher when you quit the game.',
+    description: 'Locks presents to your display refresh (sync interval 1) to eliminate screen tearing, including with DLSS Frame Generation when supported by your driver.',
     control: 'toggle',
   },
   {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
-    description: 'Skips the startup logos.',
+    description: 'Jumps straight past startup logos to the title screen.',
     control: 'toggle',
   },
   {
     key: 'weatherFix',
     label: 'Dynamic Weather Fix (Experimental)',
-    description: 'Try this if the weather stops changing.',
+    description: 'Fixes stuck weather locks, seasonal schedule progression, and day-0 forecast wraparound (ported from sov87/larp-weather-fix). Off by default.',
     control: 'toggle',
   },
   {
     key: 'asyncCompute',
     label: 'Async Compute Queue',
-    description: 'Can improve smoothness. Turn off if your graphics driver crashes.',
-    control: 'toggle',
-  },
-  {
-    key: 'prepareMode',
-    label: 'Shader preparation',
-    description: 'Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.',
-    control: 'select',
-    choices: [['full', 'Full'], ['balanced', 'Balanced'], ['fast', 'Fast']],
-  },
-  {
-    key: 'gpuCrashDiagnostics',
-    label: 'GPU crash details',
-    description: 'Save extra details in launcher.log after a GPU crash. May reduce performance.',
+    description: 'Use a dedicated compute queue when the game submits async work. Choose Auto or 5 recording workers to allow it.',
     control: 'toggle',
   },
   {
     key: 'lazyPipelines',
     label: 'Lazy Pipeline Compilation',
-    description: 'Loads faster but new areas may stutter the first time.',
+    description: 'Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.',
     control: 'toggle',
   },
   {
     key: 'subrenderWorkers',
-    label: 'Rendering threads',
-    description: 'CPU threads used for rendering. Choose 5 to 8.',
+    label: 'Subrender Workers',
+    description: 'Auto keeps 5 recording workers with async compute and requests up to 8 when it is off. Manual choices above 5 disable game async compute.',
     control: 'select',
-    choices: pairChoices('5', '6', '7', '8'),
+    choices: [['0', 'Auto'], ...pairChoices('5', '6', '7', '8')],
   },
   {
     key: 'dlssPreset',
-    label: 'DLSS model preset',
-    description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
+    label: 'DLSS Render Preset',
+    description: 'Transformer / CNN render preset for DLSS. Layer defaults to Preset K.',
     control: 'select',
     choices: [['default', 'Default (K)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
   },
   {
     key: 'dlssInt8',
     label: 'DLSS INT8 Acceleration (RTX 20/30)',
-    description: 'Speeds up DLSS on RTX 20 and 30 series cards. Replaces the frame generation unlocker when active.',
+    description: 'Hardware INT8 Tensor Core kernels for DLSS SR & Ray Reconstruction on RTX 20/30 GPUs (dlssg_sm86). Auto accelerates RR (all modes) & SR Performance/Ultra Perf; Preset M/L forces INT8 on all quality modes including Quality. With the MFG Unlocker on, the INT8 package does DLSS frame generation itself and the Unlocker is not loaded (the two crash together).',
     control: 'select',
     choices: [
       ['off', 'Off (Stock FP16)'],
@@ -274,14 +206,14 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'mipBias',
     label: 'Texture Mip Bias',
-    description: 'Lower values sharpen textures but may cause shimmer.',
+    description: 'Overrides layer texture mip bias. Negative values make textures sharper.',
     control: 'decimal',
     placeholder: 'Auto',
   },
   {
     key: 'streamBudget',
     label: 'Stream Budget',
-    description: 'Memory for loading textures and objects.',
+    description: 'Caps texture and geometry streaming memory requested by the title.',
     control: 'integer',
     min: 1,
     placeholder: 'Default',
@@ -289,26 +221,17 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'cardBudget',
-    label: 'Video memory limit',
-    description: 'Limits how much video memory the game can use.',
+    label: 'Card VRAM Budget',
+    description: 'Caps the VRAM allocation budget used by the compatibility layer.',
     control: 'integer',
     min: 1,
     placeholder: 'Default',
     unit: 'MB',
   },
   {
-    key: 'keptMipsMb',
-    label: 'Texture cache',
-    description: 'Keeps textures in video memory to reduce reloading. Leave blank for Auto.',
-    control: 'integer',
-    min: 1,
-    placeholder: 'Auto',
-    unit: 'MiB',
-  },
-  {
     key: 'dstorageCacheGb',
     label: 'DirectStorage Cache Cap',
-    description: 'Disk space for recently loaded game data.',
+    description: 'Maximum decoded data kept in the DirectStorage disk cache.',
     control: 'integer',
     min: 0,
     placeholder: '256',
@@ -317,19 +240,19 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'mfgUnlocker',
     label: 'Custom MFG-Unlocker DLL',
-    description: 'Leave blank to use the built-in file.',
+    description: 'Optional override DLL path. Leave blank to use the built-in verified mfg/MFGUnlocker.dll.',
     control: 'dll',
   },
   {
     key: 'ultimateEdition',
     label: 'Ultimate Edition',
-    description: 'Enable if you own this edition.',
+    description: 'Owned add-on entitlement · 9PN4LLBR8RCH',
     control: 'toggle',
   },
   {
     key: 'viceCityPack',
     label: 'Vice City Pack',
-    description: 'Enable if you own this pack.',
+    description: 'Owned add-on entitlement · 9PLVSSH8849X',
     control: 'toggle',
   },
 ]
@@ -337,7 +260,7 @@ export const launchFields: LaunchFieldMeta[] = [
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
   { id: 'graphics', label: 'Graphics' },
   { id: 'upscaling', label: 'Upscaling & Frame Gen' },
-  { id: 'keybinds', label: 'Controls' },
+  { id: 'keybinds', label: 'Keybinds' },
   { id: 'game', label: 'Game & Paths' },
   { id: 'advanced', label: 'Advanced' },
 ]
@@ -375,35 +298,24 @@ export const autoCenterOptions: SegmentedOption[] = [
   { value: 'on', label: 'Stock' },
 ]
 
-// This changes how on-foot bindings are interpreted. It has no key capture.
-export const autoPadLayoutControl = {
-  key: 'autoPadLayout',
-  label: 'Automatic controller layout',
-  description: 'Match on-foot keyboard controls to the in-game controller layout. Turn off to use your button bindings directly.',
-} as const
-
 export const keybindGroups: KeybindGroupMeta[] = [
   {
     title: 'Native PC Actions',
     actions: [
-      { key: 'Headlights', label: 'Headlights', pad: 'Native action', description: 'Toggles vehicle headlights without ducking (H by default).' },
-      { key: 'QuickThrow', label: 'Quick Throw / Detonate', pad: 'Native action', description: 'Throws equipped throwable while aiming and detonates explosives (G by default).' },
-      { key: 'SwitchShoulder', label: 'Swap Camera Shoulder', pad: 'Native action', description: 'Swaps left/right aiming shoulder without jumping (X by default).' },
-      { key: 'Dive', label: 'Dive Underwater', pad: 'Native action', description: 'Dives underwater while swimming (Ctrl by default).' },
-      { key: 'VehicleAim', label: 'Drive-By Aim', pad: 'Native action', description: 'Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).' },
+      { key: 'Headlights', label: 'Headlights', pad: 'Native', description: 'Toggles vehicle headlights without ducking (H by default).' },
+      { key: 'QuickThrow', label: 'Quick Throw / Detonate', pad: 'Native', description: 'Throws equipped throwable while aiming and detonates explosives (G by default).' },
+      { key: 'SwitchShoulder', label: 'Swap Camera Shoulder', pad: 'Native', description: 'Swaps left/right aiming shoulder without jumping (X by default).' },
+      { key: 'Dive', label: 'Dive Underwater', pad: 'Native', description: 'Dives underwater while swimming (Ctrl by default).' },
+      { key: 'VehicleAim', label: 'Drive-By Aim', pad: 'Native', description: 'Aims from cars and boats without braking or opening the Weapon Wheel (RMB by default).' },
       { key: 'Focus', label: 'Focus / Special Ability', pad: 'LS+RS', description: 'Single-button Focus / Special trigger (CapsLock or Mouse4 by default).' },
     ],
   },
   {
     title: 'Vehicles & Aircraft',
     actions: [
-      { key: 'Horn', label: 'Horn', pad: 'LS', description: 'Sound the horn while driving.' },
       { key: 'Handbrake', label: 'Handbrake', pad: 'Car A', description: 'Car handbrake while driving; Space stays Jump on foot and boats.' },
       { key: 'AircraftYawLeft', label: 'Aircraft Yaw Left', pad: 'Air X', description: 'Rudder yaw left while flying planes, helicopters, or blimps (Q by default).' },
       { key: 'AircraftYawRight', label: 'Aircraft Yaw Right', pad: 'Air B', description: 'Rudder yaw right while flying planes, helicopters, or blimps (E by default).' },
-      { key: 'AircraftPitchForward', label: 'Aircraft Pitch Forward', pad: 'LS Up', description: 'Lower the nose. Bind both pitch directions to use forward/back for throttle.' },
-      { key: 'AircraftPitchBack', label: 'Aircraft Pitch Back', pad: 'LS Down', description: 'Raise the nose. Clear either pitch direction to restore forward/back for pitch.' },
-      { key: 'AircraftGear', label: 'Aircraft Landing Gear', pad: 'LS', description: 'Toggle landing gear while piloting. This key takes priority over Quick Throw.' },
     ],
   },
   {
@@ -413,21 +325,21 @@ export const keybindGroups: KeybindGroupMeta[] = [
       { key: 'MoveDown', label: 'Move Backward / Brake', pad: 'LS Down', description: 'Walk backward or brake/reverse vehicles.' },
       { key: 'MoveLeft', label: 'Move Left / Steer Left', pad: 'LS Left', description: 'Strafe or steer left.' },
       { key: 'MoveRight', label: 'Move Right / Steer Right', pad: 'LS Right', description: 'Strafe or steer right.' },
-      { key: 'Sprint', label: 'Auto-Sprint Key (Optional)', pad: 'Sprint', description: 'Extra key for automatic sprinting.' },
+      { key: 'Sprint', label: 'Auto-Sprint Key (Optional)', pad: 'Sprint', description: 'Optional extra auto-sprint key (Shift already sprints via A on Classic scheme).' },
     ],
   },
   {
     title: 'Combat & Actions',
     actions: [
-      { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Fire or increase throttle. Hold O for 50% in detected trigger minigames. Elsewhere (including single-axis throttle or missed prompts), also hold RightStickMouse (default Alt). With O held, use top-row 9/0 for less/more pressure. Release digits to maintain pressure, O to reset. Bound keys keep their actions.' },
-      { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Aim or brake. Hold U for 50% in detected trigger minigames. Elsewhere (including single-axis throttle or missed prompts), also hold RightStickMouse (default Alt). With U held, use top-row 7/8 for less/more pressure. Release digits to maintain pressure, U to reset. Bound keys keep their actions.' },
-      { key: 'A', label: 'Run / Sprint / Confirm', pad: 'A', description: 'Shift sprints. Enter confirms menus.' },
+      { key: 'RT', label: 'Fire / Attack', pad: 'RT', description: 'Primary trigger (shoot on foot, fire in vehicles).' },
+      { key: 'LT', label: 'Aim / Brake', pad: 'LT', description: 'Left trigger (aim on foot, cinematic speed down).' },
+      { key: 'A', label: 'Run / Sprint / Confirm', pad: 'A', description: 'Hold Shift to run/sprint on Classic scheme; Enter confirms menus.' },
       { key: 'B', label: 'Reload / Cancel / Melee', pad: 'B', description: 'Reload weapon, melee, or go back in menus.' },
       { key: 'X', label: 'Jump / Climb / Boat Jump', pad: 'X', description: 'Jump, climb, boat jump, or Cinematic Auto Drive.' },
       { key: 'Y', label: 'Enter / Exit Vehicle', pad: 'Y', description: 'Enter, hijack, or exit vehicles.' },
       { key: 'LB', label: 'Weapon Wheel', pad: 'LB', description: 'Hold Tab for Weapon Wheel (mouse selects; scroll cycles items).' },
       { key: 'RB', label: 'Cover / Car Fire', pad: 'RB', description: 'Take cover on foot or fire from vehicles.' },
-      { key: 'LS', label: 'Crouch / Gear', pad: 'LS', description: 'Ctrl and Shift only lean while driving.' },
+      { key: 'LS', label: 'Crouch / Horn / Gear', pad: 'LS', description: 'Crouch on foot, horn in cars, landing gear in aircraft.' },
       { key: 'RS', label: 'Look Behind', pad: 'RS', description: 'Look behind on foot and in vehicles (C or Middle Click).' },
     ],
   },
@@ -467,15 +379,11 @@ export const graphicsTabFields: string[] = [
   'frame_rate',
   'texture_detail',
   'gamma',
-  'first_person',
-  'first_person_fov',
   'perfOverlay',
-  'panel_scale',
-  'hidePipelineBanner',
 ]
 
 /** DualSense options shown on the Controls page. */
-export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
+export const dualsenseFields: string[] = ['dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
 
 /** Post-processing & screen effect toggles shown under Graphics. */
 export const postfxFields: string[] = [
@@ -494,8 +402,11 @@ export const worldFields: string[] = ['draw_scale', 'crowd_density', 'traffic_de
 export const upscalingTabFields: string[] = [
   'upscaler',
   'upscaler_mode',
+  'dlssPreset',
   'ray_reconstruction',
+  'dlssInt8',
   'upscaler_sharpening',
+  'upscaler_sharpener',
   'frame_generation',
   'frame_generator',
   'useMfgUnlocker',
@@ -503,23 +414,17 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix']
+export const gameTabLaunchFields: string[] = ['skipIntro', 'weatherFix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */
 export const advancedEngineFields: string[] = [
-  'dlssPreset',
-  'dlssInt8',
-  'upscaler_sharpener',
   'asyncCompute',
-  'prepareMode',
   'lazyPipelines',
-  'gpuCrashDiagnostics',
   'subrenderWorkers',
   'mipBias',
   'streamBudget',
   'cardBudget',
-  'keptMipsMb',
   'dstorageCacheGb',
   'scaling_mode',
   'taa',
@@ -532,35 +437,29 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
-  display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
-  hdr: 'Turn on HDR in Windows first. Restart the game to apply.',
-  resolution: 'Higher resolutions look sharper and use more video memory.',
-  frame_rate: 'Limits FPS for steadier motion.',
-  upscaler: 'Boosts FPS by rendering fewer pixels.',
-  upscaler_mode: 'Choose Quality for detail, Performance for speed or DLAA for native resolution.',
-  ray_reconstruction: 'Uses DLSS to reduce noise in reflections and lighting.',
-  upscaler_sharpening: 'Adjusts edge sharpness after upscaling.',
-  upscaler_sharpener: 'RCAS reduces halos. CAS brings out fine detail.',
-  frame_generation: 'Adds extra frames for smoother motion.',
-  frame_generator: 'DLSS needs an RTX card. FSR works on most GPUs.',
-  reflex: 'Reduces the delay between input and what you see.',
-  texture_detail: 'Lower this if you run out of video memory.',
-  motion_blur: 'Blurs movement to make it look smoother.',
-  depth_of_field: 'Blurs objects outside the focus area.',
-  vignette: 'Darkens the corners of the screen.',
-  aim_vignette: 'Darkens corners when aiming or driving fast.',
-  dark_edges: 'Turn back on if you see blocky edges.',
-  heat_haze: 'Adds a shimmer above hot surfaces.',
-  draw_scale: 'Lower this to show fewer distant objects and improve FPS.',
-  crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
-  traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
-  panel_scale: 'Size of the F9 performance overlay. Smaller covers less of the HUD.',
-  gamma: 'Adjusts brightness in shadows and midtones.',
-  scaling_mode: 'Sets the render resolution when upscaling is off.',
-  taa: 'Smooths jagged edges over several frames.',
-  motion_blur_limit: 'Limits how far moving objects blur.',
-  motion_blur_scale: 'Adjusts the strength of motion blur.',
-  sync_interval: 'How many screen refreshes each frame stays visible.',
+  display_mode: 'Borderless fills the whole monitor with Direct Flip and instant Alt+Tab (default). Windowed uses a standard movable frame. Alt+Enter toggles anytime.',
+  hdr: 'HDR10 output (BT.2020 PQ). Requires Windows HDR enabled on an HDR display; falls back cleanly to SDR otherwise (applies on next launch).',
+  resolution: 'Output display resolution.',
+  frame_rate: 'Target frame-rate cap. Leave Auto or pick 60 for smooth pacing.',
+  upscaler: 'Render at a lower internal resolution and reconstruct cleanly with DLSS, FSR, or XeSS.',
+  upscaler_mode: 'Higher quality renders more native pixels; Performance gives more FPS. Native / DLAA renders at full resolution for the best image (Series X only, needs the most VRAM).',
+  ray_reconstruction: 'Replaces built-in spatial RT denoisers with NVIDIA DLSS Ray Reconstruction (Preset F). Requires nvngx_dlssd.dll in Runtimes.',
+  upscaler_sharpening: 'Post-upscale sharpening strength (HDR-safe AMD RCAS/CAS for DLSS, built-in RCAS for FSR).',
+  upscaler_sharpener: 'DLSS sharpening filter: RCAS prevents halos and damps RT grain (default); CAS adds extra micro-contrast pop.',
+  frame_generation: 'Inserts generated frames between rendered frames for smoother motion (FSR is 2×; XeSS is 2× on NVIDIA/AMD and up to 4× on Intel Arc).',
+  frame_generator: 'DLSS uses NVIDIA Streamline (2×–4×); FSR works on any GPU (2×); XeSS runs at 2× on NVIDIA/AMD and 2×–4× on Intel Arc.',
+  reflex: 'Reduces input latency, especially helpful with DLSS Frame Generation.',
+  texture_detail: 'Lowering texture detail saves VRAM on 8 GB GPUs.',
+  motion_blur: 'Camera and object motion blur.',
+  depth_of_field: 'Experimental. Off keeps distant scenes and backgrounds sharp (applies on next launch).',
+  vignette: 'Experimental. Off removes corner darkening; uses translated composite shader on next launch.',
+  aim_vignette: 'Experimental (build 1.0.2.1). Off removes extra dark vignette when aiming or driving fast.',
+  dark_edges: 'Experimental (partial). Off removes dark top/bottom/side screen gradients; re-enable if blocky artifacts appear.',
+  heat_haze: 'Experimental. Off skips heat shimmer distortion in early composite & scattering while keeping sky/atmosphere intact.',
+  draw_scale: 'How far objects and grass are drawn. Below 100% cuts CPU draw calls in the city; changes apply live.',
+  crowd_density: 'How many pedestrians spawn. Lower cuts CPU AI and draw load; changes apply live.',
+  traffic_density: 'How many road and parked vehicles spawn. Lower cuts CPU simulation and draw load; changes apply live.',
+  gamma: 'Display brightness curve. Auto matches the console default (2.40).',
 }
 
 export interface SegmentedOption {
@@ -571,24 +470,14 @@ export interface SegmentedOption {
   title?: string
 }
 
-// These two settings already present "default" and "off" as one position.
-// Keep their distinct write values. Other off/on definitions also expose Auto.
-export const titleSwitchOff: Partial<Record<string, string>> = {
-  hdr: 'default',
-  first_person: 'off',
-  ray_reconstruction: 'off',
-}
-
-export const automaticSwitchOptions: SegmentedOption[] = [
-  { value: 'default', label: 'Auto' },
-  { value: 'off', label: 'Off' },
-  { value: 'on', label: 'On' },
-]
-
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   display_mode: [
     { value: 'default', label: 'Borderless', matches: ['default', 'borderless'] },
     { value: 'windowed', label: 'Windowed' },
+  ],
+  hdr: [
+    { value: 'default', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
   ],
   frame_rate: [
     { value: 'default', label: 'Auto' },
@@ -599,10 +488,14 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ],
   upscaler: [
     { value: 'default', label: 'Auto' },
-    { value: 'off', label: 'Game Default (TAAU)' },
+    { value: 'off', label: 'Off' },
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'xess', label: 'XeSS' },
+  ],
+  ray_reconstruction: [
+    { value: 'off', label: 'Off', matches: ['default', 'off'] },
+    { value: 'on', label: 'On' },
   ],
   upscaler_sharpener: [
     { value: 'default', label: 'RCAS', matches: ['default', 'rcas'] },
@@ -637,7 +530,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: '1', label: '1' },
     { value: '2', label: '2' },
   ],
-  motion_blur: automaticSwitchOptions,
+  motion_blur: [
+    { value: 'default', label: 'Auto' },
+    { value: 'off', label: 'Off' },
+    { value: 'on', label: 'On' },
+  ],
 }
 
 export function isBinarySwitchDef(def: Definition): boolean {
@@ -680,9 +577,9 @@ export const runtimeHighlights: Record<string, string> = {
 
 /* Crisp 1.5px stroke monochrome SVG icons (100% inline, CSP 'self' compliant) */
 export const icons = {
-  mods: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5.5h2.2a1.4 1.4 0 1 1 2.6 0H10v2.3a1.4 1.4 0 1 1 0 2.6V13H3V5.5Z"/></svg>`,
   setup: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 13.2 4v3.6c0 3.1-2.2 5.6-5.2 6.6-3-1-5.2-3.5-5.2-6.6V4L8 1.8Z"/><path d="m5.6 8 1.7 1.7 3.2-3.4"/></svg>`,
   brand: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M7.5 7.5 12 16.5l4.5-9" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  home: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><path d="M2 7 8 2l6 5v7H9.8V9.5H6.2V14H2Z"/></svg>`,
   play: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.2 2.8a.6.6 0 0 1 .9-.52l8.1 4.8a.6.6 0 0 1 0 1.04l-8.1 4.8a.6.6 0 0 1-.9-.52V2.8Z"/></svg>`,
   stop: `<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1.2"/></svg>`,
   shaders: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 13.5 5.4v5.2L8 13.8 2.5 10.6V5.4L8 2.2Z"/><path d="M2.5 5.4 8 8.6l5.5-3.2M8 8.6v5.2"/></svg>`,
@@ -704,59 +601,8 @@ export const icons = {
   upload: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 10.5V2.7M5 5.6 8 2.5l3 3.1M3 13h10"/></svg>`,
   info: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 7.3v3.5"/><circle cx="8" cy="5.1" r=".6" fill="currentColor" stroke="none"/></svg>`,
   arrowRight: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9M8.8 4.2 12.5 8l-3.7 3.8"/></svg>`,
-  chat: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 3.6A1.4 1.4 0 0 1 3.2 2.2h6.2a1.4 1.4 0 0 1 1.4 1.4v3.8a1.4 1.4 0 0 1-1.4 1.4H5.6L3.2 10.6V8.8A1.4 1.4 0 0 1 1.8 7.4V3.6Z"/><path d="M12.6 5.6h.2a1.4 1.4 0 0 1 1.4 1.4v3.6a1.4 1.4 0 0 1-1.4 1.4v1.8l-2.4-1.8H7.8a1.4 1.4 0 0 1-1.3-.9"/></svg>`,
-  kofi: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.2 4.4h9v5.2a3 3 0 0 1-3 3h-3a3 3 0 0 1-3-3V4.4Z"/><path d="M11.2 5.6h.9a1.9 1.9 0 0 1 0 3.8h-1"/><path d="M6.7 10.2S4.6 9 4.6 7.6a1.05 1.05 0 0 1 2.1-.4 1.05 1.05 0 0 1 2.1.4c0 1.4-2.1 2.6-2.1 2.6Z" fill="currentColor" stroke="none"/></svg>`,
   winMin: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><path d="M3.5 8.5h9"/></svg>`,
   winMax: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="3.5" y="3.5" width="9" height="9" rx="1"/></svg>`,
   winRestore: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" aria-hidden="true"><rect x="3.2" y="5" width="7.8" height="7.8" rx="1"/><path d="M5.5 5V3.8a1 1 0 0 1 1-1h5.8a1 1 0 0 1 1 1v5.8a1 1 0 0 1-1 1H11"/></svg>`,
   winClose: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" aria-hidden="true"><path d="m4 4 8 8M12 4l-8 8"/></svg>`,
-}
-
-// Mirror the title presets. Runtime eligibility also requires working DLSS and
-// verified memory budgets for the output that the game actually creates.
-const seriesSNative = new Set(['1280x720', '1280x800', '1664x936', '1680x1050', '1920x1080', '1920x1200', '2560x1440'])
-
-function outputSize(profile: string, resolution: string): string {
-  if (resolution !== 'default') return resolution
-  return profile === 'series-s' ? '1920x1080' : '3840x2160'
-}
-
-export function allowsNative(profile: string, resolution: string, upscaler: string, nvidia: boolean): boolean {
-  if (profile !== 'series-s') return true
-  return nvidia && (upscaler === 'dlss' || upscaler === 'default')
-    && seriesSNative.has(outputSize(profile, resolution))
-}
-
-const renderScales = new Map([
-  ['default', 0.5], ['native', 1], ['ultra quality', 0.77], ['quality', 2 / 3],
-  ['balanced', 0.58], ['performance', 0.5], ['ultra performance', 1 / 3],
-])
-
-// Preview the requested size. F9 reports the actual dispatch after any backend fallback.
-export function renderDimensions(profile: string, resolution: string, mode: string, upscaler: string, nvidia: boolean): string {
-  const output = outputSize(profile, resolution)
-  const backend = upscaler === 'default' ? (nvidia ? 'dlss' : 'fsr') : upscaler
-  const effective = mode === 'native' && !allowsNative(profile, resolution, upscaler, nvidia) ? 'quality' : mode
-  const scale = renderScales.get(effective)
-  if (!scale || !/^\d+x\d+$/.test(output) || !['dlss', 'fsr', 'xess'].includes(backend)) return ''
-  const unit = backend === 'dlss' && scale === 1 ? 1 : 16
-  return output.split('x').map(Number).map(side =>
-    Math.max(1, Math.min(Math.floor(side / unit), Math.round(side * Math.fround(scale) / unit))) * unit
-  ).join('×')
-}
-
-// Position zero restores the game camera. Every other position selects one
-// choice from the runtime's settings table, including the lowest angle.
-export function fovSlider(choices: string[], value: string, defaultLabel: string) {
-  const index = choices.indexOf(value) + 1
-  const max = choices.length
-  return {
-    index, min: 0, max, isDefault: index === 0,
-    text: index ? `${choices[index - 1]}°` : defaultLabel,
-    pct: max ? 100 * index / max : 0,
-  }
-}
-
-export function fovSetting(choices: string[], position: number): string {
-  return choices[position - 1] ?? 'default'
 }

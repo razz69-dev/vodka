@@ -87,7 +87,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -121,7 +121,7 @@ fn times_init(on: &OnceLock<bool>) -> bool {
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     larp_tracy::ON || times()
 }
 
@@ -209,6 +209,8 @@ unsafe impl Send for Marks {}
 pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
+    /// Whether a D3D12 `BeginEvent` marker (`LARP_PIX_MARKERS=1`) is currently open on this list.
+    pix_open: AtomicBool,
     marks: Mutex<Marks>,
 }
 
@@ -219,10 +221,17 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        let markers = crate::pix::markers();
+        if !on() && !markers {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
+        if markers {
+            self.pix_open.store(false, Ordering::Relaxed);
+        }
+        if !on() {
+            return;
+        }
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
@@ -270,13 +279,32 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    let timestamps = on();
+    let markers = crate::pix::markers();
+    if !timestamps && !markers {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+        let label = name();
+        if markers {
+            if list.zones.pix_open.swap(true, Ordering::Relaxed) {
+                crate::pix::end_event(&list.list);
+            }
+            if let Some(phase) = scope {
+                let full = format!("{phase} | {label}");
+                crate::pix::begin_event(&list.list, &full);
+            } else {
+                crate::pix::begin_event(&list.list, &label);
+            }
+        }
+        if timestamps {
+            list.flush_pending_barriers();
+            marked(&list.list, &list.zones, key, scope, label);
+        } else {
+            list.zones.key.store(key, Ordering::Relaxed);
+        }
     }
 }
 
@@ -321,6 +349,9 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
+    if crate::pix::markers() && list.zones.pix_open.swap(false, Ordering::Relaxed) {
+        crate::pix::end_event(&list.list);
+    }
     if !on() {
         return;
     }
@@ -405,6 +436,9 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    if crate::pix::markers() {
+        crate::pix::begin_event(list, name);
+    }
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -432,6 +466,9 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+    if crate::pix::markers() {
+        crate::pix::end_event(list);
+    }
     if !on() {
         return;
     }
@@ -725,10 +762,14 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
+/// Ticks by the title's phase the work was recorded under (`""`: none
+/// named), per host queue, since the last report.
+static PHASES: [Mutex<Option<std::collections::HashMap<&'static str, u64>>>; 2] = [const { Mutex::new(None) }; 2];
+
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
+    let mut held = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let sums = held.get_or_insert_with(Default::default);
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
         let s = match sums.get_mut(mark.name.as_ref()) {
@@ -738,6 +779,12 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+    }
+    drop(held);
+    let mut phases = PHASES[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let phases = phases.get_or_insert_with(Default::default);
+    for (k, mark) in marks.iter().enumerate() {
+        *phases.entry(mark.scope.unwrap_or("")).or_default() += t[k + 1].saturating_sub(t[k]);
     }
 }
 
@@ -858,6 +905,71 @@ fn between(queue: usize, late: u64) -> Gaps {
     gaps
 }
 
+/// With the card's time by what ran: the same time by the title's render
+/// phase the work was recorded under, per queue, and by class of work
+/// (dispatches, draws, the layer's own); and with `LARP_CARD_TIMES_FILE`
+/// naming a file, every kind of `all` appended to it as tab-separated
+/// lines (ms a frame, stretches a frame, longest ms, name) under a line
+/// with the frames.
+fn by_phase_and_class(frames: f64, all: &[(f64, f64, f64, String)]) {
+    let mut lines: Vec<String> = Vec::new();
+    for queue in 0..2 {
+        let Some(phases) = PHASES[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            continue;
+        };
+        let Some(hz) = crate::host::host().and_then(|h| h.queue_clock(queue)).map(|(_, hz)| hz).filter(|&hz| hz != 0) else {
+            continue;
+        };
+        let mut phases: Vec<(&str, f64)> = phases.into_iter().map(|(n, t)| (n, t as f64 * 1e3 / hz as f64 / frames)).collect();
+        phases.sort_by(|a, b| b.1.total_cmp(&a.1));
+        lines.push(format!(
+            "{} queue: {}",
+            crate::queues::name(queue),
+            phases.iter().map(|(n, ms)| format!("{} {ms:.3}", if n.is_empty() { "no phase named" } else { n })).collect::<Vec<_>>().join("; ")
+        ));
+    }
+    let mut classes = [(0.0f64, 0usize); 4];
+    for (ms, _, _, name) in all {
+        if name.starts_with(BETWEEN) {
+            continue;
+        }
+        let class = if name.starts_with("compute ") {
+            0
+        } else if name.starts_with(DRAWS) {
+            1
+        } else if name.starts_with("layer") {
+            2
+        } else {
+            3
+        };
+        classes[class].0 += ms;
+        classes[class].1 += 1;
+    }
+    tracing::info!(
+        "the card's time by the title's phase (LARP_CARD_TIMES), ms a frame over {frames:.0} frames: {}; by class on both queues: \
+         dispatches {:.3} in {} kinds, draws {:.3} in {}, the layer's own {:.3} in {}, other {:.3} in {}",
+        lines.join(" | "),
+        classes[0].0,
+        classes[0].1,
+        classes[1].0,
+        classes[1].1,
+        classes[2].0,
+        classes[2].1,
+        classes[3].0,
+        classes[3].1,
+    );
+    if let Some(path) = std::env::var_os("LARP_CARD_TIMES_FILE").filter(|p| !p.is_empty()) {
+        use std::io::Write;
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let mut text = format!("# frames {frames:.0}\n");
+            for (ms, n, longest, name) in all {
+                text.push_str(&format!("{ms:.4}\t{n:.2}\t{longest:.3}\t{name}\n"));
+            }
+            let _ = file.write_all(text.as_bytes());
+        }
+    }
+}
+
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
@@ -949,6 +1061,7 @@ pub(crate) fn report() {
         }
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    by_phase_and_class(frames, &all);
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
@@ -971,6 +1084,20 @@ pub(crate) fn report() {
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
+    crate::draw::promoted_srv_report(frames);
+    let top_compute: Vec<String> = all
+        .iter()
+        .filter(|(_, _, _, name)| name.starts_with("compute "))
+        .take(80)
+        .map(|(ms, n, _, name)| format!("{name} {ms:.3} ({n:.1})"))
+        .collect();
+    if !top_compute.is_empty() {
+        tracing::info!(
+            "top compute dispatches (LARP_CARD_TIMES), heaviest {} as ms a frame: {}",
+            top_compute.len(),
+            top_compute.join("; ")
+        );
+    }
     if !stood.is_empty() {
         tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \

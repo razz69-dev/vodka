@@ -57,13 +57,27 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
-// Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1), sun tiles in 2f03a2df10503cef.
-// s20 holds the OR reduction read at 0xbe8. Keep its low nibble before the load at
-// 0x1334 replaces s20. Nothing else uses s9 before the pack. s8 comes from s21 & 15
-// or 2 via readfirstlane, so shifting and adding cannot carry between fields.
-// Neither SCC result is read before the next shift at 0x1390. s46 feeds v23..v26
-// for image_store at 0x13e4. Whether that view saturates to a byte is unverified.
+/// Programs whose `v_mad_f32`/`v_mac_f32` also stay unfused with `LARP_SHADOW_SPLIT_MATH`.
+const TILED_SHADOWS: &[u64] = &[
+    0x9991e29feaa26e3e, 0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, 0x191ecaed66eea3b1,
+    0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348, 0xfa0bd10a35bfef3c,
+    0xab5455fc6abb804f, 0x31d703207b51549a, 0x1d44a723bdebbf27, 0x65de113e23fa4fdd,
+    0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7, 0x240cb516c1af0bc3, 0xb4b0427232707598,
+    0xabd7a22106898c66, 0xd7db57731ada919b, 0x804b342cb4b9d1e9,
+];
+
+pub(super) fn tiled_shadow() -> bool {
+    TILED_SHADOWS.contains(&current_hash())
+}
+
 const SUN_TILE_PACK: &[Code] = &[
+    // 2f03a2df10503cef packs material flags for each 16x16 sun-shadow tile.
+    // The low field (s8) is already ANDed with 15 or set to 2. The OR
+    // reduction in s20 can also carry bit 5. Shifting it into R8_UINT
+    // saturates the whole byte to 255 on this path, falsely setting bit 1
+    // (skip shadow classification). Narrow the upper field too. The
+    // fields are disjoint so (s9 << 4) + s8 is exactly the packed byte.
+    // Both SCC results are dead before the next scalar shift at 0x1390.
     Code {
         len: 7424,
         fnv: 0x7c6d_ae8c_1b0c_607b,
@@ -82,14 +96,15 @@ const SUN_TILE_PACK: &[Code] = &[
     },
 ];
 
-// Only the matching program's feed_code digest depends on this experiment.
+// Only the matching program's feed_code digest depends on this switch.
+// Default-on in Whiskey unless explicitly disabled (`0` / `off` / `false`).
 fn sun_tile_pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| sun_tile_requested(std::env::var("LARP_SUN_TILE_PACK").ok().as_deref()))
 }
 
 fn sun_tile_requested(value: Option<&str>) -> bool {
-    value == Some("1")
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
 }
 
 // Private A/B for CS_TemporalResolve2_Water, adapted from PoolBoyVI's VODKA #1285.
@@ -355,6 +370,216 @@ pub(super) enum Rule {
 
 const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 
+/// Optimization profile selected for a single program by hash (`PROFILES` or
+/// `LARP_SHADER_PROFILES`), trading cross-block CSE, hoisting, and
+/// rematerialization against Ada Wave32 register pressure and occupancy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) enum OptProfile {
+    /// Default heuristic: `Balanced` when `inv_handles >= 18 && peak >= 64`,
+    /// otherwise `Standard`.
+    #[default]
+    Auto,
+    /// Pure baseline: full cross-block CSE, `DOM_LOADS`, descriptor hoisting, LICM.
+    Standard,
+    /// Pressure-aware relief (Exp 9B): local handles/host-table/fixed/const-int,
+    /// no `DOM_LOADS`, no heap-handle hoisting, capped header LICM & loop handles.
+    Balanced,
+    /// Full pressure relief (Exp 9): all CSE block-local, no `DOM_LOADS`,
+    /// no `place_descriptors`, no heap-handle hoisting, no LICM.
+    Aggressive,
+    /// Baseline minus `place_descriptors`, `hoist_heap_handles`, and cross-block
+    /// `FIXED`/`DOM_LOADS`; keeps full cross-block pure `REUSE` and LICM.
+    NoFixed,
+    /// Baseline minus `place_descriptors`, `hoist_heap_handles`, and LICM;
+    /// keeps full cross-block pure `REUSE` and `FIXED`/`DOM_LOADS`.
+    NoHoist,
+    /// Baseline + Phase 1 cross-block sinking + Phase 2 selective rematerialization
+    /// (no Phase 3 intra-block sinking, preserving ILP).
+    RematOnly,
+    /// `Balanced` + Phase 1 cross-block sinking + Phase 2 selective rematerialization
+    /// (no Phase 3 intra-block sinking).
+    BalancedRemat,
+    /// `Balanced` + Phase 1 + Phase 2 + Phase 3 intra-block sinking (Exp 10).
+    BalancedSinkRemat,
+    /// `Aggressive` + Phase 1 cross-block sinking + Phase 2 selective rematerialization
+    /// (no Phase 3 intra-block sinking).
+    AggressiveRemat,
+    /// `Aggressive` + Phase 1 + Phase 2 + Phase 3 intra-block sinking.
+    AggressiveSinkRemat,
+    /// `NoHoist` + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
+    NoHoistRemat,
+    /// `NoFixed` + Phase 1 cross-block sinking + Phase 2 selective rematerialization.
+    NoFixedRemat,
+    /// `Standard` + aggressive shifted & reassociated 128-bit `Load4` raw-buffer vectorization
+    /// (for load-issue-bound shaders such as `6695d7f5e3f6d351`).
+    WideLoads,
+    /// `Balanced` + `wide_shifted_loads`.
+    BalancedWide,
+    /// `BalancedRemat` + `wide_shifted_loads`.
+    BalancedRematWide,
+    /// `BalancedSinkRemat` + `wide_shifted_loads`.
+    BalancedSinkRematWide,
+    /// `NoHoist` + `wide_shifted_loads`.
+    NoHoistWide,
+    /// `AggressiveSinkRemat` + `wide_shifted_loads`.
+    AggressiveSinkRematWide,
+    /// `Standard` CSE/LICM/dom_loads, but `place_descriptors` hoists ONLY loop
+    /// descriptors (no cap) and never hoists non-loop sibling-branch descriptors
+    /// (targeting 80-reg Ada pixel shaders).
+    LoopOnlyDesc,
+    /// `LoopOnlyDesc` + `wide_shifted_loads`.
+    LoopOnlyDescWide,
+}
+
+impl OptProfile {
+    fn tag(self) -> u64 {
+        match self {
+            Self::Auto => 0,
+            Self::Standard => 1,
+            Self::Balanced => 2,
+            Self::Aggressive => 3,
+            Self::NoFixed => 4,
+            Self::NoHoist => 5,
+            Self::RematOnly => 6,
+            Self::BalancedRemat => 7,
+            Self::BalancedSinkRemat => 8,
+            Self::AggressiveRemat => 9,
+            Self::AggressiveSinkRemat => 10,
+            Self::NoHoistRemat => 11,
+            Self::NoFixedRemat => 12,
+            Self::WideLoads => 13,
+            Self::BalancedWide => 14,
+            Self::BalancedRematWide => 15,
+            Self::BalancedSinkRematWide => 16,
+            Self::NoHoistWide => 17,
+            Self::AggressiveSinkRematWide => 18,
+            Self::LoopOnlyDesc => 19,
+            Self::LoopOnlyDescWide => 20,
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "standard" | "std" | "baseline" => Some(Self::Standard),
+            "balanced" | "bal" | "exp9b" => Some(Self::Balanced),
+            "aggressive" | "agg" | "exp9" => Some(Self::Aggressive),
+            "nofixed" | "no_fixed" => Some(Self::NoFixed),
+            "nohoist" | "no_hoist" => Some(Self::NoHoist),
+            "rematonly" | "remat_only" | "remat" => Some(Self::RematOnly),
+            "balancedremat" | "balanced_remat" | "balremat" => Some(Self::BalancedRemat),
+            "balancedsinkremat" | "balanced_sink_remat" | "balsink" | "exp10" => {
+                Some(Self::BalancedSinkRemat)
+            }
+            "aggressiveremat" | "aggressive_remat" | "aggremat" => Some(Self::AggressiveRemat),
+            "aggressivesinkremat" | "aggressive_sink_remat" | "aggsink" => {
+                Some(Self::AggressiveSinkRemat)
+            }
+            "nohoistremat" | "nohoist_remat" | "no_hoist_remat" => Some(Self::NoHoistRemat),
+            "nofixedremat" | "nofixed_remat" | "no_fixed_remat" => Some(Self::NoFixedRemat),
+            "wideloads" | "wide_loads" | "load4" => Some(Self::WideLoads),
+            "balancedwide" | "balanced_wide" => Some(Self::BalancedWide),
+            "balancedrematwide" | "balanced_remat_wide" => Some(Self::BalancedRematWide),
+            "balancedsinkrematwide" | "balanced_sink_remat_wide" => {
+                Some(Self::BalancedSinkRematWide)
+            }
+            "nohoistwide" | "no_hoist_wide" => Some(Self::NoHoistWide),
+            "aggressivesinkrematwide" | "aggressive_sink_remat_wide" => {
+                Some(Self::AggressiveSinkRematWide)
+            }
+            "looponlydesc" | "loop_only_desc" => Some(Self::LoopOnlyDesc),
+            "looponlydescwide" | "loop_only_desc_wide" => Some(Self::LoopOnlyDescWide),
+            _ => None,
+        }
+    }
+}
+
+const PROFILES: &[(u64, OptProfile)] = include!("by_hash/profiles.rs");
+
+struct EnvProfiles {
+    map: std::collections::HashMap<u64, OptProfile>,
+    wildcard: Option<OptProfile>,
+}
+
+fn parse_profile_spec(spec: &str) -> EnvProfiles {
+    let mut map = std::collections::HashMap::new();
+    let mut wildcard = None;
+    for raw_line in spec.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        for token in line.split([',', ';']) {
+            let token = token.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let Some((lhs, rhs)) = token.split_once('=') else {
+                continue;
+            };
+            let Some(prof) = OptProfile::parse(rhs) else {
+                continue;
+            };
+            let key = lhs.trim();
+            if key == "*" {
+                wildcard = Some(prof);
+            } else {
+                let hex = key
+                    .strip_prefix("0x")
+                    .or_else(|| key.strip_prefix("0X"))
+                    .unwrap_or(key);
+                if let Ok(h) = u64::from_str_radix(hex, 16) {
+                    map.insert(h, prof);
+                }
+            }
+        }
+    }
+    EnvProfiles { map, wildcard }
+}
+
+fn env_profiles() -> &'static EnvProfiles {
+    static ENV: std::sync::OnceLock<EnvProfiles> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let Some(val) = std::env::var("LARP_SHADER_PROFILES").ok() else {
+            return EnvProfiles {
+                map: std::collections::HashMap::new(),
+                wildcard: None,
+            };
+        };
+        let trimmed = val.trim();
+        let text = if let Some(path) = trimmed.strip_prefix('@') {
+            std::fs::read_to_string(path).unwrap_or_default()
+        } else {
+            trimmed.to_owned()
+        };
+        parse_profile_spec(&text)
+    })
+}
+
+/// The resolved optimization profile for program hash `h`.
+/// Returns `OptProfile::Auto` for `h == 0` (synthetic modules outside `enter_hash`).
+pub(crate) fn opt_profile_of(h: u64) -> OptProfile {
+    if h == 0 {
+        return OptProfile::Auto;
+    }
+    let env = env_profiles();
+    if let Some(&prof) = env.map.get(&h) {
+        return prof;
+    }
+    if let Some(prof) = env.wildcard {
+        return prof;
+    }
+    PROFILES
+        .iter()
+        .find(|e| e.0 == h)
+        .map_or(OptProfile::Auto, |e| e.1)
+}
+
+/// The resolved optimization profile of the program currently being emitted on this thread.
+pub(crate) fn current_opt_profile() -> OptProfile {
+    opt_profile_of(current_hash())
+}
+
 /// Programs whose LDS reads stay inside the group's memory in the lanes outside EXEC
 /// (`lower::with_idle_lds_reads`). Each of them runs on a host of 32-lane waves in a form that
 /// leaves skips or early-outs out, so that every lane walks to the group barriers its LDS
@@ -445,6 +670,14 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// `Rule::WaveWide` compute programs whose cross-lane operations inside the byte-offset range
+/// `[from, to)` are wave-local early-outs or wave-uniform scalar spills rather than 64-lane
+/// tile reductions: on a Wave32 host (`exchange.is_some()`), masks, mask-SCC tests, lane
+/// reads/writes, and `v_readfirstlane_b32` inside `[from, to)` run per host wave with no
+/// cross-wave LDS barriers and no outer branch widening, while everything outside `[from, to)`
+/// (e.g. the tile reduction and first-lane atomic epilogue) keeps exact 64-lane `WaveWide`.
+const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_body.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -466,6 +699,8 @@ pub(super) struct Lowering {
     pub exchanged_adds: bool,
     /// [`BOUNDED_SCALAR_READS`].
     pub bounded_scalar_reads: bool,
+    /// [`LOCAL_WAVE_BODY`]: byte-offset range `[from, to)` kept wave-local on Wave32 hosts.
+    pub local_wave_body: Option<(usize, usize)>,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -486,7 +721,9 @@ fn lowering_of(h: u64) -> Lowering {
         ordered_views: ORDERED_VIEWS.contains(&h),
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
-        uint_buffer: classifier_flags(h, classifier_uint()),
+        local_wave_body: LOCAL_WAVE_BODY.iter().find(|e| e.0 == h).map(|e| (e.1, e.2)),
+        uint_buffer: classifier_flags(h, classifier_uint())
+            .or_else(|| (h == 0x9991e29feaa26e3e && sun_classifier_uint()).then_some((4, 480))),
     }
 }
 
@@ -540,6 +777,7 @@ thread_local! {
             ordered_views: false,
             exchanged_adds: false,
             bounded_scalar_reads: false,
+            local_wave_body: None,
             uint_buffer: None,
         }) };
 }
@@ -618,7 +856,19 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
+// Investigate packed tile words without changing either raster classifier.
+fn sun_classifier_uint() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("LARP_SUN_CLASSIFIER_UINT")
+        .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on")))
+}
+
 fn rule_of(h: u64) -> Option<Rule> {
+    if matches!(h, 0x922e1d0ee1e19a85 | 0xbe6ce5d849d51127 | 0x2620_6188_6907_2a85)
+        && !crate::paired_shadows()
+    {
+        return (h == 0x2620_6188_6907_2a85).then_some(Rule::WaveWide);
+    }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
 
@@ -728,7 +978,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, local_wave_body, uint_buffer,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -753,6 +1003,11 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         if bounded_scalar_reads {
             f.u64(9);
         }
+        if let Some((from, to)) = local_wave_body {
+            f.u64(11);
+            f.usize(from);
+            f.usize(to);
+        }
         any = true;
     }
     if idle_lds_reads_of(h) {
@@ -766,6 +1021,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     any |= feed_water_fallback(&mut f, h);
     // (tag 7)
     any |= super::sites::feed(h, &mut f);
+    // (tag 8) per-shader optimization profile (`PROFILES` / `LARP_SHADER_PROFILES`)
+    let prof = opt_profile_of(h);
+    if prof != OptProfile::Auto {
+        f.u64(8);
+        f.u64(prof.tag());
+        any = true;
+    }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
 }
 
@@ -839,6 +1101,44 @@ impl Feed {
         self.usize(items.len());
         for item in items {
             each(self, item);
+        }
+    }
+}
+
+#[cfg(test)]
+mod whiskey_sun_tile_tests {
+    use super::SUN_TILE_PACK;
+
+    #[test]
+    fn packed_tile_writes_are_single_word_scalar_edits() {
+        let mut bytes = Vec::new();
+        for (patch, offset) in SUN_TILE_PACK.iter().zip([0x1330, 0x1354]) {
+            assert_eq!((patch.len, patch.fnv), (7424, 0x7c6d_ae8c_1b0c_607b));
+            assert_eq!((patch.from, patch.to, patch.words.len()), (offset, offset + 4, 1));
+            bytes.extend(patch.words[0].to_le_bytes());
+        }
+        bytes.extend(0xbf81_0000u32.to_le_bytes());
+        let ins = crate::gfx10::decode(&bytes).unwrap();
+        assert_eq!(ins[0].name(), Some("s_and_b32"));
+        assert_eq!(ins[1].name(), Some("s_lshl4_add_u32"));
+        assert_eq!(ins[2].name(), Some("s_endpgm"));
+    }
+
+    #[test]
+    fn material_bits_cannot_set_unrelated_shadow_flags() {
+        let [mask, pack] = SUN_TILE_PACK else { panic!("expected two edits") };
+        // SOP2 destination and two scalar source encodings.
+        let regs = |w: u32| ((w >> 16) & 127, w & 255, (w >> 8) & 255);
+        let (dst, src, literal) = regs(mask.words[0]);
+        let (out, high, low) = regs(pack.words[0]);
+        assert_eq!((dst, src, literal), (9, 20, 128 + 15));
+        assert_eq!((out, high, low), (46, dst, 8));
+        for any in 0..=255u32 {
+            for all in 0..=15 {
+                let packed = ((any & (literal - 128)) << 4) + all;
+                assert_eq!(packed.min(255), ((any << 4) | all) & 255);
+                assert_eq!(packed & 2, all & 2);
+            }
         }
     }
 }
@@ -962,9 +1262,10 @@ mod loops_open_tests {
 
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 16] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
+            ("PROFILES", PROFILES.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
             ("IDLE_LDS_READS", IDLE_LDS_READS.to_vec()),
             ("ALIKE", ALIKE.to_vec()),
@@ -975,6 +1276,7 @@ mod loops_open_tests {
             ("ORDERED_VIEWS", ORDERED_VIEWS.to_vec()),
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
+            ("LOCAL_WAVE_BODY", LOCAL_WAVE_BODY.iter().map(|e| e.0).collect()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
             ("LOOPS_OPEN", LOOPS_OPEN.to_vec()),
         ];
@@ -999,6 +1301,25 @@ mod loops_open_tests {
         assert!(!lowering_of(0xfd67_a8f1_ed9d_bd53).bounded_scalar_reads);
         assert_eq!(BOUNDED_SCALAR_READS.len(), 2);
     }
+
+    /// The three `CS_GenerateShadowMasks*` `WaveWide` programs keep their shadow-sampling body
+    /// wave-local on Wave32 while preserving full 64-lane `WaveWide` epilogues.
+    #[test]
+    fn local_wave_body_names_the_three_shadow_mask_programs_only() {
+        let expected = [
+            (0x0a5ecfee6b79e13b, 0x10b0, 0x7048),
+            (0xbc76_c37f_9fa3_672b, 0x1080, 0x7018),
+            (0x12b0_005a_30bc_18a9, 0x1250, 0x6fb8),
+        ];
+        assert_eq!(LOCAL_WAVE_BODY.len(), expected.len());
+        for (h, from, to) in expected {
+            assert!(from < to && from % 4 == 0 && to % 4 == 0, "{h:016x}");
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
+            let on = Lowering { local_wave_body: Some((from, to)), ..Lowering::default() };
+            assert_eq!(lowering_of(h), on, "{h:016x}");
+        }
+        assert_eq!(lowering_of(0x0a5ecfee6b79e13c).local_wave_body, None);
+    }
 }
 
 #[cfg(test)]
@@ -1012,17 +1333,33 @@ mod tiled_shadow_tests {
             0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
             0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
             0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
+            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, // two #432 routes, measured faster paired
         ];
         for h in paired {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded fallback: {h:016x}");
         }
-        // The six #432 routes, plus the translated fallback for plain Cascades.
+        // The four other #432 routes, plus the translated fallback for plain Cascades.
         for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
-                  0xfa0bd10a35bfef3c, 0x922e1d0ee1e19a85, 0xbe6ce5d849d51127,
-                  0x191ecaed66eea3b1] {
+                  0xfa0bd10a35bfef3c, 0x191ecaed66eea3b1] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }
+    }
+
+    #[test]
+    fn parses_profile_specs() {
+        use super::{OptProfile, parse_profile_spec};
+        let spec = "# comment\n922e1d0ee1e19a85=BalancedSinkRemat\n0xbba90b2f00000001 = agg, *=Standard\n";
+        let parsed = parse_profile_spec(spec);
+        assert_eq!(
+            parsed.map.get(&0x922e1d0ee1e19a85),
+            Some(&OptProfile::BalancedSinkRemat)
+        );
+        assert_eq!(
+            parsed.map.get(&0xbba90b2f00000001),
+            Some(&OptProfile::Aggressive)
+        );
+        assert_eq!(parsed.wildcard, Some(OptProfile::Standard));
     }
 }

@@ -29,6 +29,19 @@
     (0xabd7a22106898c66, Rule::LanePairs), // CS_ShadowRenderTiledMiscHairAlphaPPPC
     (0xd7db57731ada919b, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaPPPC
 
+    // CS_ShadowRenderTiledCascadesAlphaCB and CS_ShadowRenderTiledCascadesCB, two of the six
+    // #432 routes, moved to paired lanes like the ten above: the sun's tiled shadows, the
+    // heaviest translated program at 4K on NVIDIA. The stripped form meets at 144 group
+    // barriers a pass (128 threads); paired lanes at 1 (64 threads, two console lanes each).
+    // The interface is the same. Measured on an RTX 5080 (driver 621.47, 4K, DLSS Quality + RR,
+    // frame generation 2x, v0.6.3 with both translations as replacement files, the same save
+    // and view, three 2-minute runs A / B / A again): the two programs' card time 0.80 / <=0.33
+    // / 0.79 ms a frame, graphics queue 27.41 / 26.61 / 27.06 ms, no dark blocks standing or
+    // in a city drive. The other four #432 routes (the PPPC ones) keep the stripped form:
+    // not measured.
+    (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
+    (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+
     // CS_GenerateShadowMasks_HairOnly (8 x 8 threads: one 8 x 8-pixel tile per console wave).
     // The wave is the tile, and its 64 lanes are also 64 workers on a list:
     // - 0x7128-0x7364: six reductions over all 64 lanes (`s_or_saveexec_b64 s16, -1`, DPP
@@ -250,7 +263,7 @@
     // classifier of the constant-cost RT local shadows (`rt_local_shadows` medium and above), one
     // thread per 2 x 2 tiles (16 x 16 render pixels). Without a rule it comes out in the per-half-wave
     // form on 32-lane hosts (its waterfall reads at 0x2510-0x252c fail the allocation-idiom check).
-    (0x2620_6188_6907_2a85, Rule::WaveWide),
+    (0x2620_6188_6907_2a85, Rule::LanePairs),
     // CS_TraceShadowRays_ScreenSpaceOnlyFullRes (8 x 8 threads: one 8 x 8-pixel tile per console
     // wave), same path. 0x1308-0x1330: `s_bcnt1_i32_b64` of VCC choose the whole tile's path ("some
     // pixel needs a ray", "every pixel is below the cut-off"); a half-wave would choose for its four

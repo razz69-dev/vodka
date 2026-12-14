@@ -1456,7 +1456,7 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    if crate::texevents::early_undrained().0 >= (if crate::cardmem::low_reserve() { 32 } else { EARLY_MOST }) {
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;
@@ -1680,6 +1680,7 @@ fn detile(
     hashes: bool,
     gpu: bool,
 ) -> Detiled {
+    let _stage = crate::critical::stage(crate::critical::Stage::Detile);
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
         upload: None,
@@ -2281,7 +2282,17 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        let cap = kept_cap();
+        self.limit = if crate::cardmem::under_pressure() && cap.is_none() {
+            0
+        } else {
+            kept_limit(f.target(), cap)
+        };
+        if crate::cardmem::low_reserve() && cap.is_none() {
+            // Only released handles live in this cache. Reduce its retention
+            // gradually without forcing a full eviction on a single frame.
+            self.limit = self.limit.min(self.kept_bytes.saturating_sub(16 << 20).max(32 << 20));
+        }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());

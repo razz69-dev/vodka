@@ -1825,10 +1825,11 @@ dependencies = [
 
 [[package]]
 name = "larp-launcher"
-version = "0.7.1"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",

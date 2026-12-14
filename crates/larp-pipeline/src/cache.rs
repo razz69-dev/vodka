@@ -72,6 +72,10 @@ impl Cache {
         Ok(path)
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Atomically publish a completed conversion. The caller retains its output
     /// even on failure. Adapted from Whiskey v0.1.1 by @frizzynero (nerofrizzy),
     /// GPL-3.0-or-later.

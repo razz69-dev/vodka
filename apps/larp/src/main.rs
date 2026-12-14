@@ -71,15 +71,15 @@ fn tune_allocator() {
 }
 
 /// The build's identity (`build.rs` `build_id`), kept in the executable as
-/// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+/// `WHISKEY-BUILD-ID:<id>;` for the release script to check and logged at start.
 #[used]
-static BUILD_ID: &str = concat!("VODKA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";");
+static BUILD_ID: &str = concat!("WHISKEY-BUILD-ID:", env!("WHISKEY_BUILD_ID"), ";");
 
 #[derive(Parser)]
 #[command(
-    name = "vodka",
+    name = "whiskey",
     version,
-    about = "VODKA — Run an Xbox Series title natively on Windows"
+    about = "Whiskey — Run an Xbox Series title natively on Windows"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -232,6 +232,43 @@ enum Command {
     // VILauncher reports the hyphenated spelling (#668).
     #[command(visible_alias = "nv-profile")]
     Nvprofile,
+    /// Replay or inspect a deterministic `.wrp1` GPU compute capture bundle
+    /// (`LARP_REPLAY_CAPTURE=<dir>`), optionally comparing an `--override-dxil`
+    /// shader with GPU timestamp statistics and exact/ULP validation.
+    Replay {
+        /// Path to the `.wrp1` capture bundle.
+        bundle: PathBuf,
+        /// Optional candidate DXIL container to benchmark and validate against the bundle's baseline.
+        #[arg(long)]
+        override_dxil: Option<PathBuf>,
+        /// Timed GPU dispatch iterations.
+        #[arg(long, default_value_t = 100)]
+        iters: u32,
+        /// Warmup dispatches before timing.
+        #[arg(long, default_value_t = 10)]
+        warmup: u32,
+        /// Allowed IEEE-754 float32 ULP tolerance when validating candidate outputs (0 = exact).
+        #[arg(long, default_value_t = 0)]
+        ulp_tol: u32,
+        /// Host D3D12 command queue type (`direct` or `compute`).
+        #[arg(long, value_enum, default_value_t = ReplayQueueArg::Direct)]
+        queue: ReplayQueueArg,
+        /// Alternate baseline and candidate passes to minimize thermal/clock drift.
+        #[arg(long)]
+        paired: bool,
+        /// CPU-only metadata inspection (does not initialize D3D12 or touch the GPU).
+        #[arg(long)]
+        inspect: bool,
+        /// Optional path to write the JSON timing and validation report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ReplayQueueArg {
+    Direct,
+    Compute,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -265,9 +302,9 @@ fn main() -> Result<()> {
         target_feature = "sse4.2",
         target_feature = "cmpxchg16b",
     ))]
-    std::hint::black_box("VODKA-CPU:x86-64-v3;");
+    std::hint::black_box("WHISKEY-CPU:x86-64-v3;");
     // Logs the whole marker so link-time optimisation cannot drop its text.
-    tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
+    tracing::info!(build = std::hint::black_box(BUILD_ID), "whiskey build");
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
@@ -346,6 +383,30 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::Replay {
+            bundle,
+            override_dxil,
+            iters,
+            warmup,
+            ulp_tol,
+            queue,
+            paired,
+            inspect,
+            json_out,
+        } => larp_gpu::replay::cli_run(&larp_gpu::replay::ReplayOptions {
+            bundle_path: bundle,
+            override_dxil,
+            iters,
+            warmup,
+            ulp_tol,
+            queue: match queue {
+                ReplayQueueArg::Direct => larp_gpu::replay::ReplayQueue::Direct,
+                ReplayQueueArg::Compute => larp_gpu::replay::ReplayQueue::Compute,
+            },
+            paired,
+            inspect_only: inspect,
+            json_out,
+        }),
     }
 }
 
@@ -385,17 +446,17 @@ mod tests {
     #[test]
     fn nvprofile_answers_to_nv_profile_too() {
         for name in ["nvprofile", "nv-profile"] {
-            let cli = Cli::try_parse_from(["vodka", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let cli = Cli::try_parse_from(["whiskey", name]).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(matches!(cli.command, Command::Nvprofile), "{name}");
-            let help = Cli::try_parse_from(["vodka", name, "--help"]).err().expect("subcommand help");
+            let help = Cli::try_parse_from(["whiskey", name, "--help"]).err().expect("subcommand help");
             assert_eq!(help.kind(), ErrorKind::DisplayHelp, "{name}");
         }
-        assert!(Cli::try_parse_from(["vodka", "nv_profile"]).is_err());
+        assert!(Cli::try_parse_from(["whiskey", "nv_profile"]).is_err());
     }
 
     #[test]
     fn nvprofile_alias_is_visible_in_help() {
-        let help = Cli::try_parse_from(["vodka", "--help"]).err().expect("top-level help");
+        let help = Cli::try_parse_from(["whiskey", "--help"]).err().expect("top-level help");
         assert_eq!(help.kind(), ErrorKind::DisplayHelp);
         let text = help.to_string();
         assert!(text.split_whitespace().any(|word| word == "nvprofile"), "{text}");

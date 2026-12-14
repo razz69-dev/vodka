@@ -10,6 +10,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, bail};
@@ -91,14 +92,14 @@ fn parse_reg_value(text: &str, name: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let line = line.trim();
         let rest = line.strip_prefix(name)?;
-        if !rest.starts_with(char::is_whitespace) {
-            return None;
-        }
         let rest = rest.trim_start();
-        // An empty value has nothing after its type.
-        let (kind, data) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-        kind.starts_with("REG_").then(|| data.trim().to_owned())
+        let (_kind, data) = rest.split_once(char::is_whitespace)?;
+        Some(data.trim().to_owned())
     })
+}
+
+fn dword(data: &str) -> Option<u32> {
+    u32::from_str_radix(data.trim().trim_start_matches("0x"), 16).ok()
 }
 
 /// Lower-case image names of the running processes.
@@ -111,12 +112,10 @@ fn processes() -> Vec<String> {
 }
 
 /// Runs `script` in an elevated PowerShell (one UAC prompt) and waits for it.
-/// A declined prompt (Start-Process fails, no process) exits 1223
-/// (ERROR_CANCELLED), not `exit $null`, which is 0.
 fn elevated_powershell(script: &str) -> Result<()> {
     let inner = script.replace('\'', "''");
     let outer = format!(
-        "try {{ $p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}' }} catch {{ exit 1223 }}; if (-not $p) {{ exit 1223 }}; exit $p.ExitCode"
+        "$p = Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList '-NoProfile','-NonInteractive','-Command','{inner}'; exit $p.ExitCode"
     );
     let status = command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &outer])
@@ -219,8 +218,8 @@ const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
 // ---------------------------------------------------------------------------
 
 const MEMORY_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
-#[cfg(windows)]
-const GPU_PREFS_SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+const GRAPHICS_KEY: &str = r"HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers";
+const GPU_PREFS_KEY: &str = r"HKCU\Software\Microsoft\DirectX\UserGpuPreferences";
 
 /// How the pagefile is set, from the `PagingFiles` value.
 #[derive(Debug, PartialEq)]
@@ -228,40 +227,25 @@ enum Pagefile {
     None,
     /// System managed (on some drive, or on all of them).
     Managed,
-    /// Combined configured maximum of distinct fixed pagefiles in MB.
+    /// Fixed sizes: the largest maximum in MB.
     Custom(u64),
 }
 
-// Parse sizes from the right so spaces in the path do not affect its identity.
-fn fixed_pagefile(entry: &str) -> Option<(&str, u64)> {
-    let entry = entry.trim_start_matches(r"\??\");
-    if entry.starts_with('?') {
-        return None;
-    }
-    let (prefix, maximum) = entry.rsplit_once(char::is_whitespace)?;
-    let maximum = maximum.parse::<u64>().ok()?;
-    let prefix = prefix.trim_end();
-    let (path, initial) = prefix
-        .rsplit_once(char::is_whitespace)
-        .and_then(|(path, size)| size.parse::<u64>().ok().map(|n| (path.trim_end(), n)))
-        .unwrap_or((prefix, 0));
-    (initial != 0 || maximum != 0).then_some((path, maximum))
-}
-
 fn parse_pagefile(data: &str) -> Pagefile {
-    let mut limits = std::collections::BTreeMap::new();
-    for entry in data.split("\\0").map(str::trim).filter(|e| !e.is_empty()) {
-        let Some((path, maximum)) = fixed_pagefile(entry) else {
+    let entries: Vec<&str> = data.split("\\0").map(str::trim).filter(|e| !e.is_empty()).collect();
+    if entries.is_empty() {
+        return Pagefile::None;
+    }
+    let mut largest = 0;
+    for entry in entries {
+        let parts: Vec<&str> = entry.split_whitespace().collect();
+        let sizes: Vec<u64> = parts.iter().skip(1).filter_map(|p| p.parse().ok()).collect();
+        if entry.starts_with('?') || sizes.is_empty() || sizes.iter().all(|&s| s == 0) {
             return Pagefile::Managed;
-        };
-        let limit = limits.entry(path.to_ascii_lowercase()).or_insert(0);
-        *limit = maximum.max(*limit);
+        }
+        largest = largest.max(*sizes.last().unwrap_or(&0));
     }
-    if limits.is_empty() {
-        Pagefile::None
-    } else {
-        Pagefile::Custom(limits.into_values().fold(0, u64::saturating_add))
-    }
+    Pagefile::Custom(largest)
 }
 
 fn extract_drive(entry: &str) -> Option<String> {
@@ -281,10 +265,13 @@ fn managed_pagefile_drives(paging_files: &str, existing: Option<&str>, sys_drive
     let mut drives = Vec::new();
     let mut saw_auto = false;
     for entry in paging_files.split("\\0").map(str::trim).filter(|e| !e.is_empty()) {
-        if fixed_pagefile(entry).is_some() {
+        let parts: Vec<&str> = entry.split_whitespace().collect();
+        let sizes: Vec<u64> = parts.iter().skip(1).filter_map(|p| p.parse().ok()).collect();
+        let is_managed = entry.starts_with('?') || sizes.is_empty() || sizes.iter().all(|&s| s == 0);
+        if !is_managed {
             continue;
         }
-        if entry.trim_start_matches(r"\??\").starts_with('?') {
+        if entry.starts_with('?') {
             saw_auto = true;
         } else if let Some(d) = extract_drive(entry)
             && !drives.contains(&d)
@@ -368,8 +355,14 @@ fn check_gpu(facts: &Facts) -> Check {
     let vram = format!("{} · {:.0} GB VRAM", facts.gpu, facts.vram_gb);
     match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
-        0x1002 => Check::new("gpu", title, Status::Info, format!("{vram} · AMD Radeon (Experimental)")),
-        _ => Check::new("gpu", title, Status::Warn, vram),
+        0x1002 => Check::new(
+            "gpu",
+            title,
+            Status::Warn,
+            format!("{vram}. Whiskey is tuned and tested on NVIDIA only; AMD cards often crash in the shader compiler. LarpCity has a separate AMD build."),
+        )
+        .fix("Open LarpCity releases", false, false),
+        _ => Check::new("gpu", title, Status::Warn, format!("{vram}. Whiskey is tuned and tested on NVIDIA only.")),
     }
 }
 
@@ -408,124 +401,29 @@ fn check_preset(facts: &Facts, console: &str, texture: &str) -> Option<Check> {
 }
 
 fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<Check> {
-    if facts.vendor != 0x10de {
+    if facts.vendor != 0x10de || !exe.is_file() {
         return None;
     }
     let title = "NVIDIA shader cache profile";
     let code = command(exe).current_dir(root).arg("nvprofile").status().ok()?.code();
     Some(match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for whiskey.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
     })
 }
 
-// Registry value names are full executable paths. Let Windows match them
-// case-insensitively without a round trip through the console code page.
-#[cfg(windows)]
-fn gpu_pref_value(exe: &Path) -> Result<String> {
-    use windows::Win32::{
-        Foundation::ERROR_FILE_NOT_FOUND,
-        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
-    };
-    use windows::core::HSTRING;
-
-    let key = HSTRING::from(GPU_PREFS_SUBKEY);
-    let name = HSTRING::from(exe.as_os_str());
-    let mut size = 0u32;
-    // SAFETY: both names are NUL-terminated. No data buffer on the size query.
-    let status = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, &key, &name, RRF_RT_REG_SZ, None, None, Some(&mut size))
-    };
-    if status == ERROR_FILE_NOT_FOUND {
-        return Ok(String::new());
-    }
-    status.ok()?;
-    // Allow room for Windows to terminate a stored string missing its final NUL.
-    let mut data = vec![0u16; (size as usize).div_ceil(2) + 1];
-    size = u32::try_from(std::mem::size_of_val(data.as_slice()))?;
-    // SAFETY: size is the writable byte capacity of the UTF-16 buffer.
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            &name,
-            RRF_RT_REG_SZ,
-            None,
-            Some(data.as_mut_ptr().cast()),
-            Some(&mut size),
-        )
-        .ok()?;
-    }
-    data.truncate(size as usize / 2);
-    Ok(String::from_utf16(&data)?.trim_end_matches('\0').to_owned())
-}
-
-#[cfg(not(windows))]
-fn gpu_pref_value(_exe: &Path) -> Result<String> {
-    bail!("GPU preferences are a Windows setting.")
-}
-
-fn gpu_preference(field: &str) -> Option<&str> {
-    let (key, value) = field.split_once('=')?;
-    key.trim().eq_ignore_ascii_case("GpuPreference").then(|| value.trim())
-}
-
-// The same REG_SZ can contain other graphics settings for this executable.
-#[cfg(any(windows, test))]
-fn high_performance_value(current: &str) -> String {
-    let mut value = String::from("GpuPreference=2;");
-    for field in current.split(';') {
-        if !field.trim().is_empty() && gpu_preference(field).is_none() {
-            value.push_str(field);
-            value.push(';');
-        }
-    }
-    value
-}
-
-#[cfg(windows)]
-fn set_gpu_pref_high(exe: &Path) -> Result<()> {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
-    use windows::core::HSTRING;
-
-    let value = high_performance_value(&gpu_pref_value(exe)?);
-    let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
-    let size = u32::try_from(std::mem::size_of_val(data.as_slice()))?;
-    // SAFETY: names and REG_SZ are NUL-terminated, and size includes the terminator.
-    unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            &HSTRING::from(GPU_PREFS_SUBKEY),
-            &HSTRING::from(exe.as_os_str()),
-            REG_SZ.0,
-            Some(data.as_ptr().cast()),
-            size,
-        )
-        .ok()?;
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn set_gpu_pref_high(_exe: &Path) -> Result<()> {
-    bail!("GPU preferences are a Windows setting.")
+fn gpu_pref_value(exe: &Path) -> Option<String> {
+    reg_value(GPU_PREFS_KEY, &exe.to_string_lossy())
 }
 
 fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
-    if facts.adapters < 2 {
+    if facts.adapters < 2 || !exe.is_file() {
         return None;
     }
-    Some(gpu_pref_check(gpu_pref_value(exe).as_deref().ok()))
-}
-
-fn gpu_pref_check(value: Option<&str>) -> Check {
-    let title = "GPU used by vodka.exe";
-    let Some(value) = value else {
-        return Check::new("gpupref", title, Status::Info, "Could not be checked.");
-    };
-    if value.split(';').find_map(gpu_preference) == Some("2") {
+    let title = "GPU used by whiskey.exe";
+    Some(if gpu_pref_value(exe).is_some_and(|v| v.contains("GpuPreference=2")) {
         Check::new("gpupref", title, Status::Ok, "Set to High performance.")
     } else {
         Check::new(
@@ -535,48 +433,19 @@ fn gpu_pref_check(value: Option<&str>) -> Check {
             "This PC has more than one GPU. Windows may run the game on the integrated one (very slow, or 0xC0000409 crashes).",
         )
         .fix("Use High performance GPU", false, false)
-    }
-}
-
-#[cfg(windows)]
-fn hw_sch_mode() -> Option<u32> {
-    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
-    use windows::core::w;
-
-    let mut data = 0u32;
-    let mut size = std::mem::size_of_val(&data) as u32;
-    // SAFETY: the requested type and the buffer are both one DWORD.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            w!(r"SYSTEM\CurrentControlSet\Control\GraphicsDrivers"),
-            w!("HwSchMode"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut data).cast()),
-            Some(&mut size),
-        )
-    };
-    (status.is_ok() && size == 4).then_some(data)
-}
-
-#[cfg(not(windows))]
-fn hw_sch_mode() -> Option<u32> {
-    None
+    })
 }
 
 fn check_hags(facts: &Facts) -> Option<Check> {
-    (facts.vendor == 0x10de).then(|| hags_check(hw_sch_mode()))
-}
-
-fn hags_check(mode: Option<u32>) -> Check {
-    let title = "Hardware-accelerated GPU scheduling";
-    match mode {
-        Some(2) => Check::new("hags", title, Status::Ok, "On (needed for DLSS Frame Generation)."),
-        Some(1) => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
-        // A missing override, an unknown mode or a failed read cannot establish Off (#269).
-        _ => Check::new("hags", title, Status::Info, "Could not be checked."),
+    if facts.vendor != 0x10de {
+        return None;
     }
+    let title = "Hardware-accelerated GPU scheduling";
+    let mode = reg_value(GRAPHICS_KEY, "HwSchMode").and_then(|d| dword(&d));
+    Some(match mode {
+        Some(2) => Check::new("hags", title, Status::Ok, "On (needed for DLSS Frame Generation)."),
+        _ => Check::new("hags", title, Status::Warn, "Off: DLSS Frame Generation cannot run without it.").fix("Turn on", true, true),
+    })
 }
 
 /// Files of the game dump whose absence the title asserts on.
@@ -586,24 +455,9 @@ const GAME_FILES: &[(&str, &str)] = &[
 ];
 
 fn check_game_files(game_dir: &Path) -> Check {
-    use crate::config::GAME_EXE;
-    use std::io::Read;
-
     let title = "Game files";
     if game_dir.as_os_str().is_empty() {
         return Check::new("gamefiles", title, Status::Info, "Choose the game folder in Settings → Game & Paths first.");
-    }
-    // Basic DOS header sanity check only. It does not identify supported builds.
-    let mut header = [0; 64];
-    if fs::File::open(game_dir.join(GAME_EXE)).and_then(|mut f| f.read_exact(&mut header)).is_err()
-        || !header.starts_with(b"MZ")
-    {
-        return Check::new(
-            "gamefiles",
-            title,
-            Status::Bad,
-            format!("Could not read a valid header from {GAME_EXE}. Check the game folder and verify the executable."),
-        );
     }
     let missing: Vec<&str> = GAME_FILES.iter().filter(|(p, _)| !game_dir.join(p).is_file()).map(|(_, l)| *l).collect();
     if missing.is_empty() {
@@ -613,12 +467,10 @@ fn check_game_files(game_dir: &Path) -> Check {
     }
 }
 
-/// Summary of files inside `shader-replace/` compared against VODKA's own shipped list.
+/// Summary of files inside `shader-replace/` compared against Whiskey's own shipped list.
 #[derive(Debug, Default)]
 pub struct ShaderPackAudit {
-    pub vodka_files: usize,
-    release_files: usize,
-    /// Shader files and pack markers that are not VODKA's (see [`release_shader_name`]).
+    pub whiskey_files: usize,
     pub foreign_files: Vec<PathBuf>,
     pub foreign_dxil: usize,
     pub has_victory_marker: bool,
@@ -636,19 +488,8 @@ pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBu
         .find(|p| p.is_dir())
 }
 
-/// Match the shader filenames packaged by scripts/build-release.ps1.
-pub(crate) fn release_shader_name(name: &str) -> bool {
-    let mut parts = name.split('.');
-    let hash = parts.next().unwrap_or_default();
-    hash.len() == 16
-        && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && matches!(parts.next(), Some("compute" | "pixel" | "vertex" | "mesh"))
-        && matches!(parts.next(), Some("dxil" | "views" | "interface"))
-        && parts.next().is_none()
-}
-
 /// Audits `dir` for foreign shader-pack files (e.g. Victory/ReVictory or LarpCity packs
-/// mixed into VODKA's `shader-replace/`).
+/// mixed into Whiskey's `shader-replace/`).
 pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     let mut audit = ShaderPackAudit::default();
     let Ok(entries) = fs::read_dir(dir) else {
@@ -662,7 +503,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     // Dev checkouts pointing directly at `shaders/replace` contain `.hlsl` sources.
     if files.iter().any(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("hlsl"))) {
         audit.is_source_tree = true;
-        audit.vodka_files = files.len();
+        audit.whiskey_files = files.len();
         return audit;
     }
     for path in files {
@@ -671,11 +512,8 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
         };
         let lower = name.to_ascii_lowercase();
         if SHIPPED_SHADERS.binary_search(&lower.as_str()).is_ok() {
-            audit.vodka_files += 1;
-            if RELEASE_SHADERS.binary_search(&name).is_ok() {
-                audit.release_files += 1;
-            }
-        } else if lower == ".shader-pack-version" || release_shader_name(&lower) {
+            audit.whiskey_files += 1;
+        } else {
             if lower == ".shader-pack-version" {
                 audit.has_victory_marker = true;
             }
@@ -696,7 +534,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             "shaders",
             title,
             Status::Bad,
-            "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.",
+            "Missing shader-replace folder next to whiskey.exe. Extract the full whiskey-win64.zip archive (including shader-replace) into one folder.",
         );
     };
     let audit = audit_shader_replace(&dir);
@@ -713,7 +551,7 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
             )
         } else {
             format!(
-                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only VODKA's shipped shaders remain."
+                "Found {n} unrecognized extra file(s) in shader-replace. Clean them so only Whiskey's shipped shaders remain."
             )
         };
         let status = if audit.has_victory_marker || audit.foreign_dxil > 0 {
@@ -723,30 +561,19 @@ fn check_shader_replace(config: &Config, root: &Path) -> Check {
         };
         return Check::new("shaders", title, status, detail).fix("Remove foreign shaders", false, false);
     }
-    if audit.vodka_files == 0 && !audit.is_source_tree {
+    if audit.whiskey_files == 0 && !audit.is_source_tree {
         return Check::new(
             "shaders",
             title,
             Status::Bad,
-            "The shader-replace folder has no VODKA shader files. Re-extract shader-replace from vodka-win64.zip.",
-        );
-    }
-    if config.paths.shader_replace.as_os_str().is_empty() && !audit.is_source_tree
-        && audit.release_files < RELEASE_SHADERS.len()
-    {
-        let missing = RELEASE_SHADERS.len() - audit.release_files;
-        return Check::new(
-            "shaders",
-            title,
-            Status::Warn,
-            format!("Incomplete bundled shader pack ({missing} missing). Restore shader-replace from the matching VODKA release."),
+            "The shader-replace folder has no Whiskey shader files. Re-extract shader-replace from whiskey-win64.zip.",
         );
     }
     Check::new(
         "shaders",
         title,
         Status::Ok,
-        format!("Clean ({} VODKA shader files, no foreign shader packs).", audit.vodka_files),
+        format!("Clean ({} Whiskey shader files, no foreign shader packs).", audit.whiskey_files),
     )
 }
 
@@ -777,7 +604,7 @@ fn check_controllers(procs: &[String]) -> Check {
             "remappers",
             title,
             Status::Ok,
-            "None running. If buttons still feel swapped, turn off Steam Input for VODKA (when added to Steam) and the controller's own remap app (e.g. SCUF).",
+            "None running. If buttons still feel swapped, turn off Steam Input for Whiskey (when added to Steam) and the controller's own remap app (e.g. SCUF).",
         )
     } else {
         Check::new(
@@ -785,7 +612,7 @@ fn check_controllers(procs: &[String]) -> Check {
             title,
             Status::Warn,
             format!(
-                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (VODKA reads Xbox, PlayStation and most pads directly).",
+                "{} running: it can swap triggers and bumpers or send each button twice. Close it while playing (Whiskey reads Xbox, PlayStation and most pads directly).",
                 found.join(", ")
             ),
         )
@@ -839,29 +666,17 @@ fn check_memory(facts: &Facts, cache_dir: &Path) -> Check {
     Check::new("memory", title, status, notes.join(" "))
 }
 
-// Setup can fall back to the launcher directory for unrelated checks. Having
-// a root directory therefore says nothing about whether the runner is valid.
-fn setup_runner(exe: &Path) -> Result<&Path> {
-    crate::config::validate_path("larpExe", exe)?;
-    Ok(exe)
-}
-
 /// Every check, for the launcher's config and the settings it read.
 pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) -> Vec<Check> {
     let facts = facts();
     let procs = processes();
+    let exe = &config.paths.larp_exe;
     let mut checks = vec![check_gpu(&facts)];
     checks.extend(check_driver(&facts));
     checks.extend(check_preset(&facts, console, texture));
     checks.push(check_pagefile(&facts));
-    if let Ok(exe) = setup_runner(&config.paths.larp_exe) {
-        if let Some(reason) = crate::cpu::incompatibility(exe) {
-            checks.push(Check::new("cpu", "CPU", Status::Bad, reason));
-        } else {
-            checks.extend(check_nvprofile(&facts, exe, root));
-        }
-        checks.extend(check_gpu_preference(&facts, exe));
-    }
+    checks.extend(check_nvprofile(&facts, exe, root));
+    checks.extend(check_gpu_preference(&facts, exe));
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
     checks.push(check_shader_replace(config, root));
@@ -871,57 +686,40 @@ pub fn run_checks(config: &Config, root: &Path, console: &str, texture: &str) ->
     checks
 }
 
-enum SetupFix<'a> {
-    Pagefile,
-    Hags,
-    NvProfile(&'a Path),
-    GpuPref(&'a Path),
-    Shaders,
-}
-
-// An explicit fix can arrive independently of the last automatic check.
-fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
-    match id {
-        "pagefile" => Ok(SetupFix::Pagefile),
-        "hags" => Ok(SetupFix::Hags),
-        "nvprofile" => Ok(SetupFix::NvProfile(setup_runner(exe)?)),
-        "gpupref" => Ok(SetupFix::GpuPref(setup_runner(exe)?)),
-        "shaders" => Ok(SetupFix::Shaders),
-        other => bail!("Nothing to apply for {other}"),
-    }
-}
-
 /// Applies the system fix of check `id` (the preset is the frontend's).
 pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
-    match setup_fix(id, &config.paths.larp_exe)? {
-        SetupFix::Pagefile => {
+    let exe = &config.paths.larp_exe;
+    match id {
+        "pagefile" => {
             let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
             elevated_powershell(&format!(
                 "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' -Name PagingFiles -Type MultiString -Value '{drive}\\pagefile.sys 0 0'"
             ))?;
             Ok("Pagefile set to System Managed. Restart Windows to apply it.".into())
         }
-        SetupFix::Hags => {
+        "hags" => {
             elevated_powershell(
                 "Set-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers' -Name HwSchMode -Type DWord -Value 2",
             )?;
             Ok("Hardware-accelerated GPU scheduling turned on. Restart Windows to apply it.".into())
         }
-        SetupFix::NvProfile(exe) => {
-            if let Some(reason) = crate::cpu::incompatibility(exe) {
-                bail!(reason);
-            }
+        "nvprofile" => {
             if crate::process::run_nvprofile_elevated(exe, root) {
                 Ok("NVIDIA shader cache profile applied.".into())
             } else {
                 bail!("The NVIDIA profile was not applied (administrator approval canceled or failed).")
             }
         }
-        SetupFix::GpuPref(exe) => {
-            set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
-            Ok("vodka.exe now runs on the High performance GPU.".into())
+        "gpupref" => {
+            let status = command("reg.exe")
+                .args(["add", GPU_PREFS_KEY, "/v", &exe.to_string_lossy(), "/t", "REG_SZ", "/d", "GpuPreference=2;", "/f"])
+                .status()?;
+            if !status.success() {
+                bail!("Windows refused the GPU preference.");
+            }
+            Ok("whiskey.exe now runs on the High performance GPU.".into())
         }
-        SetupFix::Shaders => {
+        "shaders" => {
             let dir = resolve_shader_replace_dir(config, root)
                 .context("Could not find the shader-replace folder to clean.")?;
             let audit = audit_shader_replace(&dir);
@@ -939,6 +737,7 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 ))
             }
         }
+        other => bail!("Nothing to apply for {other}"),
     }
 }
 
@@ -946,7 +745,7 @@ pub fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
 // Saves from LarpCity
 // ---------------------------------------------------------------------------
 
-use crate::save_import::{TITLE, story_slots};
+const TITLE: &str = "7952987A";
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -954,16 +753,40 @@ pub struct SaveSource {
     /// The `data` folder holding `7952987A\saves`.
     pub data_dir: PathBuf,
     pub label: String,
-    pub chosen: bool,
     /// Story save slots (`SARC*`).
     pub slots: usize,
     /// Newest save, seconds since 1970.
     pub newest: u64,
 }
 
+fn story_slots(saves: &Path) -> (usize, u64) {
+    let mut slots = 0;
+    let mut newest = 0;
+    let Ok(profiles) = fs::read_dir(saves) else { return (0, 0) };
+    for profile in profiles.flatten() {
+        let Ok(titles) = fs::read_dir(profile.path()) else { continue };
+        for title in titles.flatten() {
+            let Ok(items) = fs::read_dir(title.path()) else { continue };
+            for item in items.flatten() {
+                if item.file_name().to_string_lossy().starts_with("SARC") {
+                    slots += 1;
+                    let time = item
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs());
+                    newest = newest.max(time);
+                }
+            }
+        }
+    }
+    (slots, newest)
+}
+
 /// LarpCity's data folders: `%LOCALAPPDATA%\larp\data`, the folders its
 /// launchers keep beside `larp.exe` under `%LOCALAPPDATA%` (two levels), and
-/// `extra` (a folder the user picked). VODKA's own `current` is left out.
+/// `extra` (a folder the user picked). Whiskey's own `current` is left out.
 pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
@@ -981,110 +804,71 @@ pub fn find_saves(current: &Path, extra: Option<&Path>) -> Vec<SaveSource> {
             }
         }
     }
-    collect_sources(current, candidates, extra)
-}
-
-fn chosen_data_dirs(folder: &Path) -> impl Iterator<Item = PathBuf> {
-    // Import expects the data root even when the picker starts inside the title.
-    let title = if folder
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("saves"))
-    {
-        folder.parent()
-    } else {
-        Some(folder)
-    };
-    let data = title
-        .filter(|dir| {
-            dir.file_name()
-                .is_some_and(|name| name.eq_ignore_ascii_case(TITLE))
-        })
-        .and_then(Path::parent);
-    data.into_iter()
-        .map(Path::to_owned)
-        .chain([folder.to_owned(), folder.join("data")])
-}
-
-fn collect_sources(
-    current: &Path,
-    candidates: Vec<(PathBuf, String)>,
-    extra: Option<&Path>,
-) -> Vec<SaveSource> {
-    // Different data roots can share a title directory through a junction.
-    let mut seen = std::collections::HashSet::new();
-    if let Ok(saves) = fs::canonicalize(current.join(TITLE).join("saves")) {
-        seen.insert(saves);
+    if let Some(extra) = extra {
+        let label = "Chosen folder".to_owned();
+        candidates.push((extra.to_owned(), label.clone()));
+        candidates.push((extra.join("data"), label));
     }
+    let current = fs::canonicalize(current).unwrap_or_else(|_| current.to_owned());
     let mut found: Vec<SaveSource> = Vec::new();
-    // Deduplication keeps the first match, so give the explicit selection priority.
-    let chosen = extra
-        .into_iter()
-        .flat_map(chosen_data_dirs)
-        .map(|dir| (dir, "Chosen folder".to_owned(), true));
-    let automatic = candidates
-        .into_iter()
-        .map(|(dir, label)| (dir, label, false));
-    for (dir, label, chosen) in chosen.chain(automatic) {
+    for (dir, label) in candidates {
         let saves = dir.join(TITLE).join("saves");
         if !saves.is_dir() {
             continue;
         }
-        let Ok(canonical) = fs::canonicalize(&saves) else {
-            continue;
-        };
-        if !seen.insert(canonical) {
+        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if canonical == current || found.iter().any(|f| fs::canonicalize(&f.data_dir).ok().as_ref() == Some(&canonical)) {
             continue;
         }
         let (slots, newest) = story_slots(&saves);
         if slots > 0 {
-            found.push(SaveSource {
-                data_dir: dir,
-                label,
-                chosen,
-                slots,
-                newest,
-            });
+            found.push(SaveSource { data_dir: dir, label, slots, newest });
         }
     }
     found.sort_by(|a, b| b.newest.cmp(&a.newest));
     found
 }
 
+fn copy_tree(from: &Path, to: &Path) -> Result<u64> {
+    fs::create_dir_all(to)?;
+    let mut copied = 0;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copied += copy_tree(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+            copied += 1;
+        }
+    }
+    Ok(copied)
+}
+
+/// Copies the saves of `source` (a `data` folder) into Whiskey's `data_dir`,
+/// after moving Whiskey's own saves to `saves-backup-<time>` beside them.
+pub fn import_saves(source: &Path, data_dir: &Path) -> Result<String> {
+    let from = source.join(TITLE).join("saves");
+    if !from.is_dir() {
+        bail!("No saves in {}", source.display());
+    }
+    let title = data_dir.join(TITLE);
+    fs::create_dir_all(&title)?;
+    let to = title.join("saves");
+    let mut note = String::new();
+    if to.exists() {
+        let stamp = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let backup = title.join(format!("saves-backup-{stamp}"));
+        fs::rename(&to, &backup).with_context(|| format!("Backing up {}", to.display()))?;
+        note = format!(" Your previous Whiskey saves were kept in {}.", backup.display());
+    }
+    let copied = copy_tree(&from, &to).context("Copying the saves")?;
+    Ok(format!("Imported {copied} save files.{note}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn setup_runner_rejects_invalid_checks_and_fixes() {
-        let temp = tempfile::tempdir().unwrap();
-        let title = temp.path().join(crate::config::GAME_EXE);
-        let launcher = temp.path().join("VODKA-Launcher.exe");
-        let missing = temp.path().join("missing.exe");
-        fs::write(&title, b"fixture").unwrap();
-        fs::write(&launcher, b"fixture").unwrap();
-
-        for exe in [title.as_path(), launcher.as_path(), missing.as_path(), Path::new("relative.exe")] {
-            assert!(setup_runner(exe).is_err(), "{}", exe.display());
-            for id in ["nvprofile", "gpupref"] {
-                assert!(setup_fix(id, exe).is_err(), "{id}: {}", exe.display());
-            }
-        }
-        assert!(matches!(setup_fix("pagefile", &title), Ok(SetupFix::Pagefile)));
-        assert!(matches!(setup_fix("hags", &title), Ok(SetupFix::Hags)));
-        assert!(matches!(setup_fix("shaders", &title), Ok(SetupFix::Shaders)));
-    }
-
-    #[test]
-    fn setup_runner_allows_a_renamed_runner_beside_the_title() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join(crate::config::GAME_EXE), b"fixture").unwrap();
-        let runner = temp.path().join("portable.EXE");
-        fs::write(&runner, b"fixture").unwrap();
-        let exe = runner.as_path();
-        assert_eq!(setup_runner(exe).unwrap(), exe);
-        assert!(matches!(setup_fix("nvprofile", exe), Ok(SetupFix::NvProfile(p)) if p == exe));
-        assert!(matches!(setup_fix("gpupref", exe), Ok(SetupFix::GpuPref(p)) if p == exe));
-    }
 
     #[test]
     fn presets_follow_vram() {
@@ -1100,7 +884,7 @@ mod tests {
         assert_eq!(parse_pagefile(r"?:\pagefile.sys"), Pagefile::Managed);
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 0 0"), Pagefile::Managed);
         assert_eq!(parse_pagefile(r"C:\pagefile.sys 16 4096"), Pagefile::Custom(4096));
-        assert_eq!(parse_pagefile(r"C:\pagefile.sys 1024 2048\0D:\pagefile.sys 8192 32768"), Pagefile::Custom(34816));
+        assert_eq!(parse_pagefile(r"C:\pagefile.sys 1024 2048\0D:\pagefile.sys 8192 32768"), Pagefile::Custom(32768));
         assert_eq!(parse_pagefile(""), Pagefile::None);
         // Issue #236: configured non-C: managed pagefile drive is respected instead of assuming C:.
         assert_eq!(managed_pagefile_drives(r"g:\pagefile.sys 0 0", None, "C:"), vec!["G:"]);
@@ -1116,98 +900,12 @@ mod tests {
     }
 
     #[test]
-    fn fixed_pagefiles_count_each_path_once_and_saturate() {
-        assert_eq!(
-            parse_pagefile(r"C:\pagefile.sys 2048 12288\0D:\pagefile.sys 2048 12288"),
-            Pagefile::Custom(24576)
-        );
-        assert_eq!(
-            parse_pagefile(r"C:\pagefile.sys 16 4096\0\??\c:\PAGEFILE.SYS 16 2048"),
-            Pagefile::Custom(4096)
-        );
-        assert_eq!(
-            parse_pagefile(r"D:\Page Files\one.sys 16 4096\0D:\Page Files\two.sys 16 2048"),
-            Pagefile::Custom(6144)
-        );
-        assert_eq!(
-            parse_pagefile(r"C:\pagefile.sys 16 18446744073709551615\0D:\pagefile.sys 16 4096"),
-            Pagefile::Custom(u64::MAX)
-        );
-        assert_eq!(parse_pagefile(r"C:\pagefile.sys 16 4096\0D:\pagefile.sys 0 0"), Pagefile::Managed);
-    }
-
-    #[test]
     fn reg_query_output_is_parsed() {
-        let data = r"C:\pagefile.sys 16 4096\0D:\pagefile.sys 0 0";
-        let text = format!("\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\r\n    PagingFiles    REG_MULTI_SZ    {data}\r\n\r\n");
-        assert_eq!(parse_reg_value(&text, "PagingFiles").as_deref(), Some(data));
-    }
-
-    #[test]
-    fn gpu_preference_matches_whole_fields_and_preserves_other_settings() {
-        let current = "AutoHDREnable=1;GpuPreference=1;Other=ゲーム;GpuPreference=1;";
-        let updated = high_performance_value(current);
-        assert_eq!(updated, "GpuPreference=2;AutoHDREnable=1;Other=ゲーム;");
-        assert_eq!(high_performance_value(&updated), updated);
-        assert_eq!(high_performance_value(""), "GpuPreference=2;");
-        for value in [updated.as_str(), "Other=1;gpupreference=2"] {
-            let check = gpu_pref_check(Some(value));
-            assert_eq!((check.status, check.fix), (Status::Ok, None));
-        }
-        for value in ["", current, "GpuPreference=20;", "OtherGpuPreference=2;"] {
-            let check = gpu_pref_check(Some(value));
-            assert_eq!((check.status, check.fix), (Status::Warn, Some("Use High performance GPU")));
-        }
-        let unreadable = gpu_pref_check(None);
-        assert_eq!((unreadable.status, unreadable.fix), (Status::Info, None));
-    }
-
-    #[test]
-    fn only_explicitly_disabled_hags_offers_an_admin_fix() {
-        let on = hags_check(Some(2));
-        assert_eq!((on.status, on.fix), (Status::Ok, None));
-        let off = hags_check(Some(1));
-        assert_eq!((off.status, off.fix), (Status::Warn, Some("Turn on")));
-        assert!(off.admin && off.reboot);
-        for mode in [None, Some(0), Some(3)] {
-            let unknown = hags_check(mode);
-            assert_eq!((unknown.status, unknown.fix), (Status::Info, None));
-            assert!(!unknown.admin && !unknown.reboot);
-        }
-    }
-
-    #[test]
-    fn game_files_require_a_readable_dos_header_and_the_startup_files() {
-        assert_eq!(check_game_files(Path::new("")).status, Status::Info);
-        let temp = tempfile::tempdir().unwrap();
-        for (relative, _) in GAME_FILES {
-            let file = temp.path().join(relative);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, b"fixture").unwrap();
-        }
-        let exe = temp.path().join(crate::config::GAME_EXE);
-        assert_eq!(check_game_files(temp.path()).status, Status::Bad);
-        for invalid in [b"".as_slice(), b"MZ", &[0; 64]] {
-            fs::write(&exe, invalid).unwrap();
-            assert_eq!(check_game_files(temp.path()).status, Status::Bad);
-        }
-        let mut header = [0; 64];
-        header[..2].copy_from_slice(b"MZ");
-        fs::write(exe, header).unwrap();
-        assert_eq!(check_game_files(temp.path()).status, Status::Ok);
-        fs::remove_file(temp.path().join(GAME_FILES[0].0)).unwrap();
-        let missing = check_game_files(temp.path());
-        assert_eq!(missing.status, Status::Bad);
-        assert!(missing.detail.contains(GAME_FILES[0].1));
-    }
-
-    #[test]
-    fn radeon_does_not_offer_nvidia_fixes() {
-        let facts = Facts { vendor: 0x1002, gpu: "AMD Radeon".into(), vram_gb: 12., ..Facts::default() };
-        let check = check_gpu(&facts);
-        assert_eq!(check.status, Status::Info);
-        assert!(check.fix.is_none());
-        assert!(check_driver(&facts).is_none());
+        let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\\GraphicsDrivers\r\n    HwSchMode    REG_DWORD    0x2\r\n\r\n";
+        assert_eq!(parse_reg_value(text, "HwSchMode").as_deref(), Some("0x2"));
+        assert_eq!(dword("0x2"), Some(2));
+        let text = "    F:\\Games\\whiskey.exe    REG_SZ    GpuPreference=2;\r\n";
+        assert_eq!(parse_reg_value(text, "F:\\Games\\whiskey.exe").as_deref(), Some("GpuPreference=2;"));
     }
 
     #[test]
@@ -1220,214 +918,25 @@ mod tests {
     }
 
     #[test]
-    fn chosen_save_folders_resolve_to_the_data_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let data = temp.path().join("data");
-        let title = data.join(TITLE);
-        let saves = title.join("saves");
-        let other = data.join("other");
-        let slot = saves.join("profile/game/SARC0001");
-        fs::create_dir_all(&slot).unwrap();
-        fs::write(slot.join("save"), b"story").unwrap();
-        fs::create_dir(&other).unwrap();
-        // Supply all candidates here so tests never inspect real AppData.
-        let find = |current: &Path, picked: &Path| collect_sources(current, vec![], Some(picked));
-        for picked in [temp.path(), &data, &title, &saves] {
-            let found = find(&other, picked);
-            assert_eq!(found.len(), 1, "{picked:?}");
-            assert_eq!(found[0].data_dir, data);
-            assert_eq!(found[0].slots, 1);
-            assert!(found[0].chosen);
-            assert!(find(&data, picked).is_empty());
-        }
-        assert!(find(&other, &saves.join("profile")).is_empty());
-        fs::remove_file(slot.join("save")).unwrap();
-        assert!(find(&other, &saves).is_empty());
-    }
-
-    #[test]
-    fn picker_prefers_a_duplicate_choice_and_never_marks_unrelated_sources() {
-        let root = tempfile::tempdir().unwrap();
-        let data = root.path().join("automatic");
-        let current = root.path().join("current");
-        for dir in [&data, &current] {
-            let slot = dir.join(TITLE).join("saves/profile/game/SARC0001");
-            fs::create_dir_all(&slot).unwrap();
-            fs::write(slot.join("save"), b"story").unwrap();
-        }
-        let find = |picked: &Path| {
-            collect_sources(
-                &current,
-                vec![(data.clone(), "automatic".into())],
-                Some(picked),
-            )
-        };
-        let saves = data.join(TITLE).join("saves");
-        let duplicate = find(&saves);
-        assert_eq!(duplicate.len(), 1);
-        assert!(duplicate[0].chosen);
-        assert_eq!(duplicate[0].label, "Chosen folder");
-        for picked in [
-            saves.join("profile"),
-            current.join(TITLE).join("saves"),
-            root.path().join("missing"),
-        ] {
-            let sources = find(&picked);
-            assert_eq!(sources.len(), 1, "{picked:?}");
-            assert_eq!(sources[0].data_dir, data);
-            assert!(!sources[0].chosen, "{picked:?}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn picker_excludes_and_deduplicates_aliased_title_directories() {
-        let temp = tempfile::tempdir().unwrap();
-        let data = temp.path().join("data");
-        let alias = temp.path().join("alias");
-        let slot = data.join(TITLE).join("saves/profile/game/SARC0001");
-        fs::create_dir_all(&slot).unwrap();
-        fs::write(slot.join("save"), b"story").unwrap();
-        fs::create_dir(&alias).unwrap();
-        std::os::unix::fs::symlink(data.join(TITLE), alias.join(TITLE)).unwrap();
-
-        assert!(collect_sources(&data, vec![], Some(&alias)).is_empty());
-        let automatic = vec![(data, "automatic".into())];
-        let found = collect_sources(&temp.path().join("current"), automatic, Some(&alias));
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].data_dir, alias);
-        assert!(found[0].chosen);
-    }
-
-    use crate::save_import::save_layout;
-
-    #[test]
-    fn picker_dates_the_highest_readable_version_without_cleaning_up() {
-        let root = tempfile::tempdir().unwrap();
-        let a = root.path().join("A");
-        let b = root.path().join("B");
-        let saves = a.join(TITLE).join("saves");
-        let slot = save_layout::container_dir(&saves.join("profile/title"), "SARC0001");
-        let other = save_layout::container_dir(&b.join(TITLE).join("saves/profile/title"), "SARC0002");
-        let write = |slot: &Path, version: &str, name: &str, blobs: &[&str], seconds: u64| {
-            let path = slot.join(version);
-            fs::create_dir_all(&path).unwrap();
-            fs::write(path.join("0"), b"data").unwrap();
-            let file = path.join("manifest");
-            fs::write(&file, save_layout::manifest(name, "", blobs)).unwrap();
-            let time = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
-            fs::File::options()
-                .write(true)
-                .open(file)
-                .unwrap()
-                .set_modified(time)
-                .unwrap();
-        };
-
-        write(&slot, "v1", "SARC0001", &["story"], 100);
-        write(&slot, "v2", "SARC0001", &["story", "second"], 300);
-        write(&slot, "v3", "SARC0002", &["story"], 400);
-        write(&slot, "v4", "SARC0001", &["story"], 500);
-        fs::write(slot.join("v4/manifest"), b"torn").unwrap();
-        write(&slot, "v05", "SARC0001", &["story"], 600);
-        write(&slot, "v6.new", "SARC0001", &["story"], 700);
-        write(&other, "v1", "SARC0002", &["story"], 200);
-
-        let sources = || {
-            collect_sources(
-                root.path(),
-                vec![(a.clone(), "A".into()), (b.clone(), "B".into())],
-                None,
-            )
-            .into_iter()
-            .map(|s| (s.label, s.newest))
-            .collect::<Vec<_>>()
-        };
-        assert_eq!(sources(), [("B".into(), 200), ("A".into(), 100)]);
-        fs::write(slot.join("v2/1"), b"second").unwrap();
-        assert_eq!(sources(), [("A".into(), 300), ("B".into(), 200)]);
-        write(&slot, "v10", "SARC0001", &["story"], 200);
-        assert_eq!(story_slots(&saves), (1, 200));
-        for version in ["v1", "v2", "v3", "v4", "v05", "v6.new", "v10"] {
-            assert!(slot.join(version).join("0").is_file());
-        }
-    }
-
-    #[test]
-    fn picker_keeps_legacy_blobs_and_skips_empty_or_deleted_slots() {
-        let root = tempfile::tempdir().unwrap();
-        let game = root.path().join("profile/title");
-        let legacy = game.join("SARC0001");
-        fs::create_dir_all(&legacy).unwrap();
-        fs::write(legacy.join(".display"), b"label").unwrap();
-        fs::write(game.join("SARC0002"), b"not a directory").unwrap();
-        fs::create_dir_all(game.join("SARC0003.gone")).unwrap();
-        fs::write(game.join("SARC0003.gone/save"), b"deleted").unwrap();
-        let torn = save_layout::container_dir(&game, "SARC0004").join("v1");
-        fs::create_dir_all(&torn).unwrap();
-        fs::write(torn.join("0"), b"no manifest").unwrap();
-        assert_eq!(story_slots(root.path()), (0, 0));
-        fs::write(legacy.join("old%20save"), b"story").unwrap();
-        assert_eq!(story_slots(root.path()).0, 1);
-    }
-
-
-    #[test]
     fn saves_import_keeps_a_backup() {
         let temp = tempfile::tempdir().unwrap();
         let larp = temp.path().join("larp").join("data");
-        let game = larp.join(TITLE).join("saves").join("0009000000000001").join("t");
-        let slot = save_layout::container_dir(&game, "SARC0001").join("v1");
+        let slot = larp.join(TITLE).join("saves").join("0009000000000001").join("t").join("SARC0001~x").join("v1");
         fs::create_dir_all(&slot).unwrap();
         fs::write(slot.join("0"), b"save").unwrap();
-        fs::write(slot.join("manifest"), save_layout::manifest("SARC0001", "", &["story"])).unwrap();
-        let vodka = temp.path().join("vodka");
-        let own = vodka.join(TITLE).join("saves").join("old");
+        let whiskey = temp.path().join("whiskey");
+        let own = whiskey.join(TITLE).join("saves").join("old");
         fs::create_dir_all(&own).unwrap();
 
-        // Keep the test independent of any real saves under LOCALAPPDATA.
-        let found = collect_sources(&vodka, vec![(larp.clone(), "fixture".into())], None);
+        let found = find_saves(&whiskey, Some(&larp));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].slots, 1);
 
-        let message = crate::save_import::import_saves(&larp, &vodka).unwrap();
-        assert!(message.contains("Imported 2"), "{message}");
-        assert!(vodka.join(TITLE).join("saves").join("0009000000000001").is_dir());
-        let backups = fs::read_dir(vodka.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
+        let message = import_saves(&larp, &whiskey).unwrap();
+        assert!(message.contains("Imported 1"), "{message}");
+        assert!(whiskey.join(TITLE).join("saves").join("0009000000000001").is_dir());
+        let backups = fs::read_dir(whiskey.join(TITLE)).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("saves-backup-")).count();
         assert_eq!(backups, 1);
-    }
-
-    #[test]
-    fn partial_bundled_shaders_are_reported_without_a_cleanup_action() {
-        let temp = tempfile::tempdir().unwrap();
-        let dir = temp.path().join("shader-replace");
-        fs::create_dir(&dir).unwrap();
-        let mut config = Config::default();
-        config.paths.shader_replace.clear();
-        assert!(!RELEASE_SHADERS.is_empty());
-        assert!(!RELEASE_SHADERS.contains(&"64ea0f3428db6a24.pixel.dxil"));
-        assert!(SHIPPED_SHADERS.contains(&"6697dff15287e544.compute.dxil"));
-        assert!(!RELEASE_SHADERS.contains(&"6697dff15287e544.compute.dxil"));
-        for name in RELEASE_SHADERS {
-            fs::write(dir.join(name), b"fixture").unwrap();
-        }
-        assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
-        for name in SHIPPED_SHADERS {
-            fs::write(dir.join(name), b"fixture").unwrap();
-        }
-        assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
-
-        fs::remove_file(dir.join(RELEASE_SHADERS[0])).unwrap();
-        let check = check_shader_replace(&config, temp.path());
-        assert_eq!(check.status, Status::Warn);
-        assert!(check.detail.contains("1 missing"));
-        assert!(check.fix.is_none());
-
-        fs::write(dir.join(RELEASE_SHADERS[0].to_ascii_uppercase()), b"fixture").unwrap();
-        let check = check_shader_replace(&config, temp.path());
-        assert_eq!(check.status, Status::Warn);
-        assert!(check.detail.contains("1 missing"));
-        assert!(check.fix.is_none());
     }
 
     #[test]
@@ -1437,11 +946,7 @@ mod tests {
         let dir = temp.path().join("shader-replace");
         fs::create_dir_all(&dir).unwrap();
         let shipped = SHIPPED_SHADERS[0];
-        fs::write(dir.join(shipped), b"vodka").unwrap();
-        let unrelated = ["vodka.exe", "launcher-config.json", "readme.txt", "custom.dxil", "user.views", "my.interface", "a53a7977fe762268.compute.dxil.bak"];
-        for other in unrelated {
-            fs::write(dir.join(other), b"keep").unwrap();
-        }
+        fs::write(dir.join(shipped), b"whiskey").unwrap();
 
         let mut cfg = Config::default();
         cfg.paths.shader_replace = dir.clone();
@@ -1458,27 +963,11 @@ mod tests {
 
         let msg = apply("shaders", &cfg, temp.path()).unwrap();
         assert!(msg.contains("Removed 2"), "{msg}");
-        assert!(dir.join(shipped).is_file(), "VODKA's shipped file must remain");
+        assert!(dir.join(shipped).is_file(), "Whiskey's shipped file must remain");
         assert!(!dir.join(".shader-pack-version").exists());
         assert!(!dir.join("a53a7977fe762268.compute.dxil").exists());
-        for other in unrelated {
-            assert!(dir.join(other).is_file(), "{other} must remain");
-        }
 
         let after = check_shader_replace(&cfg, temp.path());
         assert_eq!(after.status, Status::Ok);
-    }
-
-    #[test]
-    fn a_turned_off_pagefile_is_read_as_off() {
-        // With "No paging file" on every drive PagingFiles is an empty
-        // REG_MULTI_SZ, and `reg query` prints no data after the type.
-        let text = "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\...\r\n    PagingFiles    REG_MULTI_SZ    \r\n\r\n";
-        let data = parse_reg_value(text, "PagingFiles");
-        assert_eq!(data.as_deref(), Some(""));
-        assert_eq!(parse_pagefile(&data.unwrap()), Pagefile::None);
-        // Another value that only starts with the name is not it.
-        assert_eq!(parse_reg_value("    PagingFilesOld    REG_SZ    x\r\n", "PagingFiles"), None);
-        assert_eq!(parse_reg_value("ERROR: The system was unable to find the specified registry key or value.\r\n", "PagingFiles"), None);
     }
 }

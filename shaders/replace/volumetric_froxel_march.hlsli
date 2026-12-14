@@ -1541,14 +1541,14 @@ void march_segment(
             did_clamp = 1u;
         }
 
-        float neg_k = mul_legacy(asfloat(0xbfb8aa3bu), step_len);
-        float3 tr = float3(exp2(mul_legacy(neg_k, fin_s1.x)),
-                           exp2(mul_legacy(neg_k, fin_s1.y)),
-                           exp2(mul_legacy(neg_k, fin_s1.z)));
+        float neg_k = asfloat(0xbfb8aa3bu) * step_len;
+        float3 tr = exp2(neg_k * fin_s1);
         float3 om_tr = 1.0f - tr;
-        float3 step_int = float3(mul_legacy(mul_legacy(om_tr.x, sc_ext.x), inv_sig.x),
-                                 mul_legacy(mul_legacy(om_tr.y, sc_ext.y), inv_sig.y),
-                                 mul_legacy(mul_legacy(om_tr.z, sc_ext.z), inv_sig.z));
+        // `tr` is in (0, 1] and `inv_sig = rcp(max(1e-6, fin_s1))` is strictly positive finite;
+        // only `sc_ext` could carry non-finite bits if an upstream sample did, while `om_tr` is in [0, 1].
+        float3 step_int = float3(mul_legacy(om_tr.x, sc_ext.x),
+                                 mul_legacy(om_tr.y, sc_ext.y),
+                                 mul_legacy(om_tr.z, sc_ext.z)) * inv_sig;
         float3 col_out = step_int * step_rgb;
         seg_acc += col_out;
 
@@ -1599,18 +1599,14 @@ void march_segment(
     if (st.tail_acc[0] > 0.0f && st.tail_acc[4] > 0.0f)
     {
         float inv_wsum = rcp(st.tail_acc[0]);
-        float3 avg_c = float3(mul_legacy(st.tail_acc[1], inv_wsum),
-                              mul_legacy(st.tail_acc[2], inv_wsum),
-                              mul_legacy(st.tail_acc[3], inv_wsum));
-        float3 avg_p = float3(mul_legacy(st.tail_acc[6], inv_wsum),
-                              mul_legacy(st.tail_acc[7], inv_wsum),
-                              mul_legacy(st.tail_acc[5], inv_wsum));
+        float3 avg_c = float3(st.tail_acc[1], st.tail_acc[2], st.tail_acc[3]) * inv_wsum;
+        float3 avg_p = float3(st.tail_acc[6], st.tail_acc[7], st.tail_acc[5]) * inv_wsum;
         float d_f = mad(-g.cam_fwd.z, avg_c.z, mad(-g.cam_fwd.y, avg_c.x, -g.cam_fwd.x * avg_c.y));
         float4 clip_p = mad(g.vp_c0, avg_p.x, mad(g.vp_c1, avg_p.y, mad(g.vp_c2, avg_p.z, g.vp_c3)));
         float inv_cw = rcp(clip_p.w);
         float2 ndc_xy = float2(mul_legacy(clip_p.x, inv_cw), mul_legacy(clip_p.y, inv_cw));
-        float dw = mul_legacy(st.tail_acc[0], rcp(st.tail_acc[4]));
-        st.col_a.w = mad(st.tail_acc[0], rcp(st.tail_acc[4]), st.col_a.w);
+        float dw = st.tail_acc[0] * rcp(st.tail_acc[4]);
+        st.col_a.w += dw;
         st.col_a.x = mad(mad(0.5f, ndc_xy.x, g.out_off_f.x), dw, st.col_a.x);
         st.col_a.y = mad(mad(-0.5f, ndc_xy.y, g.out_off_f.y), dw, st.col_a.y);
         st.col_a.z = mad(d_f, dw, st.col_a.z);
@@ -1781,10 +1777,11 @@ void main(uint3 gid3 : SV_GroupID, uint lane_id : SV_GroupIndex)
     float j_val = (float)(int)kCode[min((asuint(frame_idx) << 2u) >> 2u, 71u)];
     float jt = frac(mad(0.25f, j_val, dither_v));
     g.step_jitter_t = (jt >= 1.0f) ? asfloat(0x3f7fffffu) : jt;
-    g.fog_h_thresh = rcp(max(1e-4f, mul_legacy(cb24_0.x, fog_w_s)));
+    float fog_base = max(1e-4f, mul_legacy(cb24_0.x, fog_w_s));
+    g.fog_h_thresh = rcp(fog_base);
     g.fog_neg_exp = mul_legacy(asfloat(0xbfb8aa3bu), fog_d_s);
     g.fog_min_val = max(1e-6f, fog_d_s);
-    g.fog_min_inv_d = max(1e-4f, mul_legacy(cb24_0.x, fog_w_s));
+    g.fog_min_inv_d = fog_base;
     g.fog_d_s = fog_d_s;
     g.out_off_f = float2(0.5f - g.screen_uv.x, 0.5f - g.screen_uv.y);
     g.is_mod3 = (((g.out3_coord.x % 3u) | (g.out3_coord.y % 3u)) == 0u);

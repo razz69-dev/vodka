@@ -148,6 +148,30 @@ const RESERVE_MOST: u64 = 1 << 30;
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
 
+// Publish the frame sample without taking LOOK inside an arena,
+// sparse registry or input-copy pool lock.
+static TRIM_PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn under_pressure() -> bool {
+    TRIM_PRESSURE.load(Relaxed)
+}
+
+fn pressure(f: Figures, was: bool) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::optimization("LARP_VRAM_TRIM"))
+        && f.budget != 0 && f.used >= f.target().saturating_sub(if was { 256 << 20 } else { 0 })
+}
+
+#[test]
+fn budget_hysteresis_keeps_trim_stable() {
+    let base = Figures { budget: 16 << 30, used: 0, system: 16 << 30 };
+    let target = base.target();
+    let f = Figures { used: target - 1, ..base };
+    assert!(!pressure(f, false));
+    assert!(pressure(f, true));
+    assert!(!pressure(Figures { used: target - (256 << 20) - 1, ..base }, true));
+}
+
 /// The last look at the system: the frame and the time of it, what it
 /// gave, and the bytes of the streamed textures' heaps then.
 struct Look {
@@ -169,12 +193,32 @@ fn look() -> (Option<Figures>, u64) {
     (l.figures, l.heaps)
 }
 
+// Separate from demand paging and streamed level selection. Only idle
+// storage and speculative preparation may respond to this watermark.
+static LOW_RESERVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn low_reserve() -> bool {
+    LOW_RESERVE.load(Relaxed)
+}
+
 fn refresh_look(l: &mut Look) {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return;
     }
     l.figures = fresh_figures();
+    static RESERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *RESERVE.get_or_init(|| std::env::var("LARP_RESIDENT_RESERVE").is_ok_and(|v| v == "1")) {
+        let margin = if low_reserve() { 1280 << 20 } else { 1024 << 20 };
+        LOW_RESERVE.store(l.figures.is_some_and(|f|
+            f.budget > 0 && f.budget.saturating_sub(f.used) < margin), Relaxed);
+    }
+    if let Some(f) = l.figures {
+        TRIM_PRESSURE.store(pressure(f, under_pressure()), Relaxed);
+        crate::sustained::budget(f.budget, f.used);
+    } else {
+        TRIM_PRESSURE.store(false, Relaxed);
+    }
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
@@ -648,9 +692,16 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_POOL_UNDER)),
     })
 }
+
+/// The budget under which the alias pool's host copies share memory
+/// ([`share_pool`]): at native 4K in Series X mode, 16 GB cards (~14.9 GiB
+/// WDDM budget) exceed VRAM budget without sharing (~15.3 GiB vs ~12.8 GiB
+/// with sharing). Kept separate from [`SHARE_UNDER`] (10 GiB) so 12-16 GB
+/// cards do not lose placement headroom or shrink streamed-texture blocks.
+const SHARE_POOL_UNDER: u64 = 20 << 30;
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
 /// independent of `LARP_ALIAS_SHARE`: used to pick smaller streamed-texture
@@ -703,6 +754,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let Some(f) = figures() else {
         return "; the card's budget: the system reports no figures, so nothing is bounded".to_owned();
     };
+    let pressure = under_pressure();
+    let headroom = (f.budget as i64 - f.used as i64) / (1 << 20);
     let mut by = [0u64; CLASSES.len()];
     for (pool, bytes) in a.largest(crate::hostmem::Place::Card) {
         by[class(pool) as usize] += bytes;
@@ -729,7 +782,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         )
     });
     format!(
-        "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
+        "; trim={pressure} headroom={headroom} MiB; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",

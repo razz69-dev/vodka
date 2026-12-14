@@ -136,6 +136,7 @@ pub(crate) fn frame(now: std::time::Instant) {
 }
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    let _stage = crate::critical::stage(crate::critical::Stage::Lock);
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -523,8 +524,9 @@ fn trace_us() -> u64 {
 }
 
 
-/// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Lists of ours no recording uses, split by host command list type:
+/// `[0]` direct, `[1]` compute (`kind == 2`).
+static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -706,6 +708,7 @@ impl Recording {
             inner.progress_waiters += 1;
         }
         self.waiters.fetch_add(1, AcqRel);
+        let _stage = crate::critical::stage(crate::critical::Stage::Dependency);
         let (mut inner, result) = self.moved.wait_timeout(inner, timeout).unwrap_or_else(|e| e.into_inner());
         self.waiters.fetch_sub(1, Release);
         if !whole {
@@ -843,8 +846,9 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             const BACKS_MOST: usize = 256;
+            let pool = usize::from(compute_for(self.kind));
             let keep = {
-                let mut backs = held(&BACKS);
+                let mut backs = held(&BACKS[pool]);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
@@ -867,7 +871,7 @@ impl Drop for Recording {
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
     let kept = {
-        let mut backs = held(&BACKS);
+        let mut backs = held(&BACKS[usize::from(compute)]);
         let at = backs.iter().rposition(|&back| {
             // SAFETY: a list of ours nobody uses.
             let host = unsafe { &(*(back as *const List)).host };
@@ -910,9 +914,9 @@ fn start() {
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
     );
-    let fast_cores = matches!(
+    let fast_cores = !matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+        Some("0" | "all" | "off" | "ALL" | "OFF")
     );
     for i in 0..n {
         let worker = move || {
@@ -923,6 +927,7 @@ fn start() {
             }
             if boost_prio {
                 crate::host::disable_thread_power_throttling();
+                #[cfg(windows)]
                 // SAFETY: plain call on our own translator thread.
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -1174,6 +1179,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
             lists = lists.len(),
             other_us = total_us.saturating_sub(closed_us + inline_us + sleep_us),
+            frame = crate::frame::current(),
+            submit_us = crate::critical::stamp(thin_t0),
             "deferred lists: submission time on the calling thread"
         );
         if let Some(t) = last_done {
@@ -1282,6 +1289,7 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
         return None;
     }
     let lane = SHARD.get().min(lanes() - 1);
+    let _stage = crate::critical::stage(crate::critical::Stage::Lock);
     Some(LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -1342,7 +1350,17 @@ macro_rules! plain {
             $(Word::retain($a, f);)*
             f.put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
-        /// Whether `op` was one of them; made on `list`.
+        #[allow(dead_code)]
+        fn command_label(op: u64) -> &'static str {
+            match op {
+                $(n if n == Plain::$op as u64 => stringify!($op),)*
+                RESET => "RESET",
+                CLOSE => "CLOSE",
+                UPLOAD => "UPLOAD",
+                _ => "variable",
+            }
+        }
+        /// Whether 'op' was one of them; made on 'list'.
         #[inline]
         fn run_plain(op: u64, list: This, w: &[u64]) -> bool {
             match op {
@@ -1803,12 +1821,14 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
     let (mut calls, mut closed) = (0, false);
     let mut skip = abandoned.load(Acquire);
     for (op, w) in commands(stream) {
+        let _timing = crate::critical::op(op);
         calls += 1;
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
+            let _stage = crate::critical::stage(crate::critical::Stage::Upload);
             let Upload { block, place, size, .. } = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours, which this thread translates.
             let back = unsafe { &mut *list.cast_mut().cast::<List>() };

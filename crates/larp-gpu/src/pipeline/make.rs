@@ -39,6 +39,7 @@ use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
 mod prebind;
+mod geometry;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
@@ -48,6 +49,27 @@ const TIER_DRAWN: u8 = 1;
 const TIER_NO_DEPTH_SHADOW: u8 = 2;
 /// Remaining non-depth-tested graphics pipelines (lighting, post-FX, UI, decals).
 const TIER_NO_DEPTH_OTHER: u8 = 3;
+const TIER_RELATED: u8 = 4;
+
+/// Predict state changes (blend, depth, targets) only within a graphics
+/// shader family seen in an actual draw. Never substitute one PSO for another.
+fn warm_sibling(mode: PreloadNoDepthMode, related: bool, remaining: usize, tier: u8) -> bool {
+    mode == PreloadNoDepthMode::Auto && related && remaining != 0
+        && matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER)
+}
+
+#[test]
+fn sibling_preload_respects_opt_out_priority_and_memory_floor() {
+    use PreloadNoDepthMode::*;
+    assert!(warm_sibling(Auto, true, 1, TIER_NONE));
+    assert!(warm_sibling(Auto, true, 1, TIER_NO_DEPTH_OTHER));
+    assert!(!warm_sibling(Auto, true, 0, TIER_NONE));
+    assert!(!warm_sibling(Auto, false, 1, TIER_NONE));
+    assert!(!warm_sibling(Auto, true, 1, TIER_DRAWN));
+    assert!(!warm_sibling(Drawn, true, 1, TIER_NONE));
+    assert!(!warm_sibling(Off, true, 1, TIER_NONE));
+    assert_eq!(preload_floor_for(Auto, TIER_RELATED), Some(PRELOAD_UNSEEN_FLOOR_BYTES));
+}
 
 /// `LARP_PRELOAD_NO_DEPTH` policy for keeping non-async graphics pipelines
 /// resident in RAM during startup to eliminate mid-gameplay draw stalls.
@@ -124,7 +146,7 @@ fn preload_floor_for(mode: PreloadNoDepthMode, tier: u8) -> Option<u64> {
         (PreloadNoDepthMode::Drawn, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::Drawn, _) => None,
         (PreloadNoDepthMode::Auto, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
-        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
+        (PreloadNoDepthMode::Auto, TIER_NO_DEPTH_SHADOW | TIER_RELATED) => Some(PRELOAD_UNSEEN_FLOOR_BYTES),
         (PreloadNoDepthMode::Auto, _) => None,
         (PreloadNoDepthMode::All, TIER_DRAWN) => Some(PRELOAD_DRAWN_FLOOR_BYTES),
         (PreloadNoDepthMode::All, TIER_NO_DEPTH_SHADOW | TIER_NO_DEPTH_OTHER) => {
@@ -490,6 +512,7 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self, prebind_on_worker: bool) {
+        let _stage = crate::critical::stage(crate::critical::Stage::Pipeline);
         if self.made.get().is_some() {
             return;
         }
@@ -987,25 +1010,32 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     result?.as_ref()
 }
 
+// With a live watchdog feeder (the waits_for_all path above), avoid
+// disappearing geometry and a base shader in place of a masked draw at
+// native UHD. Explicit legacy knobs still take precedence. Read the size
+// on a miss, not at startup before the swap chain has been configured.
+fn wait_for_uhd(size: (u32, u32), explicit: Option<bool>, strict: bool) -> bool {
+    explicit.unwrap_or_else(|| strict && u64::from(size.0) * u64::from(size.1) >= 3840 * 2160)
+}
+
+fn wait_variant(setting: &'static str, cached: &'static OnceLock<Option<bool>>) -> bool {
+    static STRICT: OnceLock<bool> = OnceLock::new();
+    let explicit = *cached.get_or_init(|| std::env::var_os(setting).map(|v| v == "1"));
+    wait_for_uhd(crate::host::output_dimensions(), explicit,
+        *STRICT.get_or_init(|| crate::optimization("LARP_UHD_STRICT")))
+}
+
 /// `LARP_WAIT_PIPELINES=1` forces synchronous waits even on depth-tested world
 /// geometry and shadow PSOs (useful for deterministic benchmarks or debugging).
 fn wait_all_graphics() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_WAIT_PIPELINES").is_some_and(|v| v == "1"))
+    static ON: OnceLock<Option<bool>> = OnceLock::new();
+    wait_variant("LARP_WAIT_PIPELINES", &ON)
 }
 
-/// `LARP_QUAD_VARIANT_WAIT=1` restores synchronous waiting on non-lasting quad
-/// mask PSO variants (#1640). Off by default so draws fall back to the base PSO
-/// while background workers compile unseen variants.
+/// Non-lasting quad masks can fall back to the base PSO below UHD.
 fn quad_variant_waits() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_QUAD_VARIANT_WAIT").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("pipelines: draws wait for their quad mask variant being made (LARP_QUAD_VARIANT_WAIT)");
-        }
-        on
-    })
+    static ON: OnceLock<Option<bool>> = OnceLock::new();
+    wait_variant("LARP_QUAD_VARIANT_WAIT", &ON)
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -1106,6 +1136,7 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// workers. (The budgeted waits leave compute to the workers: a compile
 /// can take many seconds, and those waits can end.)
 fn wait_for(p: &Arc<Pending>, frame: u64) {
+    let _stage = crate::critical::stage(crate::critical::Stage::Pipeline);
     let _zone = larp_tracy::zone!("pipeline: wait until made");
     feeder();
     if IN_WAIT.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -1127,6 +1158,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
+    let trace = crate::cut_trace();
     let made_here_flag = claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
@@ -1152,6 +1184,11 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
+    crate::sustained::pso(waited);
+    if trace && waited >= Duration::from_millis(2) {
+        tracing::info!(frame, pipeline = p.key(), made_here_flag, us = waited.as_micros() as u64,
+            "transition pipeline wait");
+    }
     if waited >= Duration::from_millis(50) {
         let kind = if p.computes() {
             "compute"
@@ -1398,6 +1435,7 @@ const LASTING_FRAME: Duration = Duration::from_secs(4);
 /// pipeline is waited for, not made here: one can take a driver many
 /// seconds, and a wait can end.
 fn wait_lasting(p: &Arc<Pending>, frame: u64) {
+    let _stage = crate::critical::stage(crate::critical::Stage::Pipeline);
     let _zone = larp_tracy::zone!("pipeline: wait past the frame's budget");
     /// The frame `frame_spent` is of; what was taken of it; what is
     /// banked ([`LASTING_BANK`]) and when that was last counted.
@@ -1437,7 +1475,10 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         bump(p);
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
+    crate::sustained::pso(elapsed);
+    let waited = elapsed.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
@@ -1470,6 +1511,7 @@ static KEPT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Waits until `p` is made or `left` has passed.
 fn until_made(p: &Pending, left: Duration) {
+    let _stage = crate::critical::stage(crate::critical::Stage::Pipeline);
     if p.made.get().is_some() {
         return;
     }
@@ -1532,6 +1574,78 @@ fn prior_draws() -> &'static HashSet<String> {
     DRAWN.get_or_init(super::created::drawn)
 }
 
+// Cold scene transitions have no draw history to seed selective startup.
+// These pairs blocked submissions for 122–2113 ms on the UHD prologue.
+// Both stage IDs are needed: the fullscreen VS alone has 21 consumers.
+// 48 base PSOs in the observed manifest. Only queue real creations
+// through the regular workers with their original graphics state.
+fn cut_pair(a: (&str, &str), b: (&str, &str)) -> bool {
+    let (first, pixel) = match (a, b) {
+        (stage, ("pixel", ps)) | (("pixel", ps), stage) => (stage, ps),
+        _ => return false,
+    };
+    matches!((first, pixel),
+        // Three open-world first-use stalls (625-1286 ms). Ten recorded
+        // state combinations. Use the exact pair, never all materials of a mesh.
+        (("mesh", "d04087a4bd8de86b"), "31d101adb46262b6") |
+        (("mesh", "70c4f59493d78540"), "3212e1d185104746") |
+        (("mesh", "d04087a4bd8de86b"), "d5ac07c00db5790d") |
+        // First visits to the full-coverage UHD shop and following scene.
+        (("mesh", "674e860f9713b8ce"), "fb93cb23cbe58dc0") |
+        (("mesh", "c0b56ee903fc6dfb"), "87649fe3f22a8ade") |
+        (("mesh", "235e56869c1ea883"), "62f761fb777fc811") |
+        (("mesh", "437f1c94d0cac7d3"), "fc1cab9b70dd327a") |
+        (("mesh", "5fa075058694eb75"), "de9dbcece5957319") |
+        (("mesh", "190b97af9168d89f"), "498ee7c94137af1e") |
+        (("vertex", "0260409b066ffdbe"), "cf9264a021fd83a4") |
+        (("vertex", "0260409b066ffdbe"), "4144eaa5e864f64c") |
+        (("mesh", "49c2ee5f1a758bf0"), "726bf0324e615ffd") |
+        (("vertex", "dfafaf385b2f94e8"), "3fcf2e878b000017") |
+        (("mesh", "f967ec7ce0b9a469"), "7e32d16aaae63999") |
+        (("mesh", "afa8b72f7a6e0236"), "5a85914b4dbf77fa") |
+        (("vertex", "6afab03d484fdba3"), "397891dd39597b0b") |
+        (("mesh", "51143b3b48a006c2"), "5a85914b4dbf77fa") |
+        (("vertex", "f9d0d11bffca1372"), "84115dd138edbac6")
+    )
+}
+
+fn cut_stages(stages: &[(&str, &str)]) -> bool {
+    match stages {
+        // The shadow pass has no pixel stage. Do not precompile the
+        // distinct material variants using this mesh by association.
+        [("mesh", "87558b78c7580ac2")] => true,
+        [a, b] => cut_pair(*a, *b),
+        _ => false,
+    }
+}
+
+fn cold_cut_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::optimization("LARP_CUT_PSO_PRELOAD"))
+}
+
+fn cold_cut(p: &Pending) -> bool {
+    if !cold_cut_enabled() {
+        return false;
+    }
+    match p.shaders.as_slice() {
+        [a] => cut_stages(&[(a.stage, &a.hash)]),
+        [a, b] => cut_stages(&[(a.stage, &a.hash), (b.stage, &b.hash)]),
+        _ => false,
+    }
+}
+
+fn cold_cut_listed(shaders: &[(&str, String)]) -> bool {
+    if !cold_cut_enabled() {
+        return false;
+    }
+    match shaders {
+        [a] => cut_stages(&[(a.0, a.1.as_str())]),
+        [a, b] => cut_stages(&[(a.0, a.1.as_str()), (b.0, b.1.as_str())]),
+        _ => false,
+    }
+}
+
 fn prior_quads() -> &'static HashSet<String> {
     static QUADS: OnceLock<HashSet<String>> = OnceLock::new();
     QUADS.get_or_init(super::created::quads)
@@ -1563,13 +1677,17 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     });
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    if !p.computes() && prior_draws().contains(p.key()) {
+    let cut = cold_cut(&p) || geometry::reported(&p);
+    if !p.computes() && (prior_draws().contains(p.key()) || cut || geometry::first_visit(&p)) {
         p.mark_preload_drawn();
     }
     if preload_on_creation(lazy, p.computes(), p.preload_tier()) {
         queue(&p);
     }
-    if lazy && !p.computes() && prior_quads().contains(p.key()) {
+    if lazy
+        && !p.computes()
+        && (prior_quads().contains(p.key()) || (cut && p.shaders.iter().any(|s| s.stage == "mesh")))
+    {
         let q = shared(Pending::quad_of(&p));
         q.mark_preload_drawn();
         queue(&q);
@@ -1627,6 +1745,24 @@ fn listed(drawn_only: bool) {
         let mut list = super::created::list();
         let with_variant = prior_quads();
         let drawn_keys = prior_draws();
+        let mut geometry = geometry::Plan::new(&list, drawn_keys);
+        let mode = preload_no_depth_mode();
+        let mut related: HashSet<Vec<(&'static str, String)>> = HashSet::new();
+        let mut siblings = 0;
+        const SIBLING_LIMIT: usize = 1536;
+        if !drawn_only
+            && mode == PreloadNoDepthMode::Auto
+            && !drawn_keys.is_empty()
+            && crate::optimization("LARP_WARM_SIBLINGS")
+        {
+            for record in &list {
+                if record.shaders.iter().any(|(stage, _)| *stage == "pixel")
+                    && drawn_keys.contains(&record.key())
+                {
+                    related.insert(record.shaders.clone());
+                }
+            }
+        }
         let count = list.len();
         // Some world geometry is created for the first time mid-drive.
         // Lazy creation alone cannot prepare it before the immediate draw.
@@ -1636,7 +1772,9 @@ fn listed(drawn_only: bool) {
             list.retain(|record| {
                 !record.shaders.is_empty()
                     && !matches!(record.shaders.as_slice(), [only] if only.0 == "compute")
-                    && drawn_history(&record.key(), drawn_keys, with_variant).0
+                    && (drawn_history(&record.key(), drawn_keys, with_variant).0
+                        || cold_cut_listed(&record.shaders)
+                        || geometry::listed_match(record))
             });
             let hashes = list.iter().flat_map(|record| record.shaders.iter().map(|(_, h)| h.as_str())).collect();
             super::created::selected_containers(&hashes)
@@ -1677,43 +1815,55 @@ fn listed(drawn_only: bool) {
             {
                 target_sets.insert(g.target_set());
             }
-            Some(shared(p))
+            let is_related = !related.is_empty() && related.contains(&listed.shaders);
+            Some((shared(p), is_related))
         });
-        let mut enqueue = |p: Arc<Pending>, variant: bool| {
-            if drawn_only || drawn_keys.contains(p.key()) {
+        let mut enqueue = |p: Arc<Pending>, is_related: bool, variant: bool| {
+            let cut = cold_cut(&p) || geometry::reported(&p);
+            if drawn_only || cut || drawn_keys.contains(p.key()) || geometry::first_visit(&p) {
                 p.mark_preload_drawn();
                 drawn_marked += 1;
+            } else {
+                let tier = p.preload_tier();
+                if warm_sibling(mode, is_related, SIBLING_LIMIT - siblings, tier)
+                    && p.preload_tier.compare_exchange(tier, TIER_RELATED, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                {
+                    siblings += 1;
+                }
             }
+            geometry.protect(&p);
             queue(&p);
             queued += 1;
-            if variant {
+            if variant || (cut && p.shaders.iter().any(|s| s.stage == "mesh")) {
                 let q = shared(Pending::quad_of(&p));
-                if drawn_only || drawn_keys.contains(q.key()) {
+                if drawn_only || cut || drawn_keys.contains(q.key()) {
                     q.mark_preload_drawn();
                     drawn_marked += 1;
                 }
+                geometry.protect(&q);
                 queue(&q);
                 variants += 1;
             }
         };
         if drawn_only {
-            for p in resolved {
+            for (p, is_related) in resolved {
                 let (_, variant) = drawn_history(p.key(), drawn_keys, with_variant);
-                enqueue(p, variant);
+                enqueue(p, is_related, variant);
             }
         } else if with_variant.is_empty() {
-            resolved.for_each(|p| enqueue(p, false));
+            resolved.for_each(|(p, is_related)| enqueue(p, is_related, false));
         } else {
             // A late record can select an earlier pipeline. Consume the list
             // into shared handles, releasing its shader names as we go, then
             // queue bases and variants in the original order.
             let pending: Vec<_> = resolved.collect();
-            for p in pending {
+            for (p, is_related) in pending {
                 let variant = !target_sets.is_empty()
                     && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
-                enqueue(p, variant);
+                enqueue(p, is_related, variant);
             }
         }
+        geometry.report();
         tracing::info!(
             listed = count,
             drawn_only,
@@ -1722,6 +1872,7 @@ fn listed(drawn_only: bool) {
             queued,
             quad_mask_variants = variants,
             drawn_preloads = drawn_marked,
+            related_preloads = siblings,
             their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -2112,6 +2263,7 @@ static CREATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// waiting in every frame in which pipelines were being made (several runs:
 /// "2504 ms waiting for pipelines" in each such frame).
 fn wait(p: &Pending, frame: u64) {
+    let _stage = crate::critical::stage(crate::critical::Stage::Pipeline);
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -2136,7 +2288,10 @@ fn wait(p: &Pending, frame: u64) {
     } else {
         until_made(p, left);
     }
-    let waited = started.elapsed().min(left);
+    let elapsed = started.elapsed();
+    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
+    crate::sustained::pso(elapsed);
+    let waited = elapsed.min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -2357,7 +2512,7 @@ impl Queue {
             match p.preload_tier() {
                 TIER_DRAWN => self.preload_drawn.push_back(p.clone()),
                 TIER_NO_DEPTH_SHADOW => self.preload_shadows.push_back(p.clone()),
-                TIER_NO_DEPTH_OTHER => self.preload_other.push_back(p.clone()),
+                TIER_NO_DEPTH_OTHER | TIER_RELATED => self.preload_other.push_back(p.clone()),
                 _ => self.queued.push_back(p.clone()),
             }
         }
@@ -3379,6 +3534,166 @@ mod tests {
 
     const GIB: u64 = 1 << 30;
 
+    // Exercise the actual graphics stream (RT formats, depth and mask)
+    // rather than checking two independently valid shader containers.
+    #[test]
+    #[ignore = "requires D3D12 debug layer and an isolated captured pipeline directory"]
+    fn validate_recorded_mesh_pair() {
+        let ms = std::env::var("LARP_VALIDATE_MS").unwrap();
+        let ps = std::env::var("LARP_VALIDATE_PS").unwrap();
+        validate_recorded_pairs(&[("mesh", &ms, &ps)]);
+    }
+
+    #[test]
+    fn open_world_preloads_match_only_observed_stage_pairs() {
+        let ms = ("mesh", "d04087a4bd8de86b");
+        let ps = ("pixel", "31d101adb46262b6");
+        assert!(cut_stages(&[ms, ps]));
+        assert!(cut_stages(&[ps, ms]));
+        assert!(cut_stages(&[ms, ("pixel", "d5ac07c00db5790d")]));
+        assert!(cut_stages(&[("mesh", "70c4f59493d78540"), ("pixel", "3212e1d185104746")]));
+        assert!(!cut_stages(&[ms, ("pixel", "3212e1d185104746")]));
+        assert!(!cut_stages(&[ms]));
+    }
+
+    #[test]
+    #[ignore = "requires isolated open-world pipeline records and D3D12 debug layer"]
+    fn validate_open_world_pipeline_states() {
+        validate_recorded_pairs(&[
+            ("vertex", "a47957bd190d900c", "c39c68b2d01857fe"),
+            ("vertex", "8921ce26b5ec9a83", "5a1553ce0e9485c6"),
+            ("vertex", "3c4e95b4ef73b703", "307c3cb9aa18db95"),
+            ("mesh", "d04087a4bd8de86b", "31d101adb46262b6"),
+            ("mesh", "70c4f59493d78540", "3212e1d185104746"),
+            ("mesh", "d04087a4bd8de86b", "d5ac07c00db5790d"),
+        ]);
+    }
+
+    /// Replay the stage/hash list extracted from a low-space playtest.
+    /// Run alone because cache selection is process-global. A regular file
+    /// in place of the cache directory forces stores to fail without using
+    /// up disk space or changing permissions on a real shader cache.
+    #[test]
+    #[ignore = "requires isolated pipeline records and LARP_VALIDATE_STAGES"]
+    fn recorded_stages_survive_unwritable_cache() {
+        use crate::pipeline;
+        let root = std::path::PathBuf::from(std::env::var_os("LARP_CACHE_DIR").unwrap());
+        let file = std::env::var_os("LARP_VALIDATE_STAGES").unwrap();
+        let stages = std::fs::read_to_string(&file).unwrap();
+        assert!(!stages.trim().is_empty());
+        crate::shader_replace::open().expect("shader replacements");
+        pipeline::use_pipeline_cache(root.join("pipelines"));
+        let cache = std::env::temp_dir().join(format!("whiskey-no-store-{}", std::process::id()));
+        std::fs::create_dir(&cache).unwrap();
+        crate::shader_cache::use_shader_cache(cache.clone());
+        std::fs::remove_dir(&cache).unwrap();
+        std::fs::File::create_new(&cache).unwrap();
+        let before = crate::shader_cache::counts().1;
+        crate::host::host().expect("D3D12 host");
+        let mut containers = pipeline::created::containers();
+        let mut checked = 0;
+        for line in stages.lines() {
+            let (kind, hash) = line.split_once(' ').unwrap();
+            let stage = match kind {
+                "mesh" => "mesh",
+                "pixel" => "pixel",
+                "vertex" => "vertex",
+                "compute" => "compute",
+                _ => panic!("unexpected stage {kind}"),
+            };
+            let shader = containers.get_mut(hash).unwrap_or_else(|| panic!("missing {line}")).resolve(stage);
+            let t = shader.translated().unwrap_or_else(|| panic!("translation failed for {line}"));
+            assert!(shader.dxil_bytes(false, false).is_some_and(|b| b.starts_with(b"DXBC")), "{line}");
+            assert!(std::ptr::eq(t, shader.translated().unwrap()));
+            checked += 1;
+        }
+        let misses = crate::shader_cache::counts().1 - before;
+        assert!(cache.is_file());
+        std::fs::remove_file(cache).unwrap();
+        assert!(misses >= checked, "expected a disk cache miss per program, got {misses}/{checked}");
+        eprintln!("Retained {checked} recorded shader translations with cache writes blocked");
+    }
+
+    fn validate_recorded_pairs(pairs: &[(&str, &str, &str)]) {
+        use crate::pipeline;
+        let root = std::path::PathBuf::from(std::env::var_os("LARP_CACHE_DIR").unwrap());
+        let mut seen = vec![0; pairs.len()];
+        assert!(std::env::var_os("LARP_D3D12_DEBUG").is_some());
+        crate::shader_replace::open().expect("shader replacements");
+        pipeline::use_pipeline_cache(root.join("pipelines"));
+        crate::shader_cache::use_shader_cache(root.join("shaders"));
+        let host = crate::host::host().expect("D3D12 host");
+        assert!(host.has_debug_queue(), "D3D12 debug queue unavailable");
+        let mut containers = pipeline::created::containers();
+        let mut checked = 0;
+        let mut failed = 0;
+        for entry in pipeline::created::list() {
+            let Some(index) = pairs.iter().position(|&(kind, vs, ps)| {
+                [(kind, vs), ("pixel", ps)].iter().all(|&(stage, hash)| {
+                    entry.shaders.iter().any(|(s, h)| *s == stage && h == hash)
+                })
+            }) else {
+                continue;
+            };
+            seen[index] += 1;
+            let shaders: Vec<_> = entry.shaders.iter()
+                .map(|(stage, hash)| containers.get_mut(hash).unwrap().resolve(stage))
+                .collect();
+            let graphics = entry.graphics().expect("recorded graphics stream");
+            for quad in [false, true] {
+                let p = HostPipeline::new(&shaders, Some(&graphics), quad);
+                let error = host.log_messages();
+                if p.is_none() || error.is_some() {
+                    eprintln!("{:?} {} quad={quad} made={}: {error:?}", pairs[index], entry.key(), p.is_some());
+                    failed += 1;
+                }
+                checked += 1;
+            }
+        }
+        eprintln!("Recorded states per shader pair: {seen:?}, checked {checked} pipelines");
+        for (&count, pair) in seen.iter().zip(pairs) {
+            assert!(count > 0, "missing recorded pair {pair:?}");
+        }
+        assert_eq!(failed, 0, "{failed} of {checked} PSOs failed");
+    }
+
+    #[test]
+    fn mesh_only_cut_does_not_pull_in_other_materials() {
+        let m = ("mesh", "87558b78c7580ac2");
+        assert!(cut_stages(&[m]));
+        assert!(!cut_stages(&[("vertex", m.1)]));
+        assert!(!cut_stages(&[m, ("pixel", "e4a42b93c631eae2")]));
+        assert!(cut_stages(&[("mesh", "674e860f9713b8ce"), ("pixel", "fb93cb23cbe58dc0")]));
+        assert!(!cut_stages(&[("mesh", "674e860f9713b8ce"), ("pixel", "05c89da0838b699f")]));
+    }
+
+    #[test]
+    fn uhd_wait_defaults_obey_explicit_choices() {
+        let uhd = (3840, 2160);
+        assert!(wait_for_uhd(uhd, None, true));
+        assert!(!wait_for_uhd(uhd, None, false));
+        assert!(!wait_for_uhd(uhd, Some(false), true));
+        assert!(!wait_for_uhd((1920, 1080), None, true));
+        assert!(wait_for_uhd((1920, 1080), Some(true), false));
+    }
+
+    #[test]
+    fn cold_preload_needs_both_complete_stage_hashes() {
+        let v = ("vertex", "dfafaf385b2f94e8");
+        let p = ("pixel", "3fcf2e878b000017");
+        assert!(cut_pair(v, p) && cut_pair(p, v));
+        let other = ("pixel", "84115dd138edbac6");
+        assert!(cut_pair(("vertex", "f9d0d11bffca1372"), other));
+        assert!(!cut_pair(v, other));
+        assert!(cut_pair(("mesh", "5fa075058694eb75"), ("pixel", "de9dbcece5957319")));
+        assert!(cut_pair(("mesh", "c0b56ee903fc6dfb"), ("pixel", "87649fe3f22a8ade")));
+        assert!(!cut_pair(("mesh", "c0b56ee903fc6dfb"), ("pixel", "62f761fb777fc811")));
+        assert!(!cut_pair(("mesh", "5fa075058694eb75"), ("pixel", "498ee7c94137af1e")));
+        assert!(!cut_pair(v, ("pixel", "3fcf2e878b000018")));
+        assert!(!cut_pair(("mesh", v.1), p));
+        assert!(!cut_pair(("vertex", "dfafaf38"), p));
+    }
+
     #[cfg(panic = "unwind")]
     #[test]
     fn a_make_that_panics_wakes_waiters_and_the_same_worker_runs_the_next_job() {
@@ -3664,6 +3979,7 @@ mod tests {
             compile_started: Default::default(),
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
+            unpromoted: Default::default(),
             quad: OnceLock::new(),
         })
     }

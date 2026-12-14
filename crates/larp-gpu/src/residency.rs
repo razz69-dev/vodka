@@ -49,6 +49,7 @@ static PENDING: AtomicU64 = AtomicU64::new(0);
 static ASYNC_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn paging() -> std::sync::MutexGuard<'static, Paging> {
+    let _stage = crate::critical::stage(crate::critical::Stage::Lock);
     PAGING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -77,6 +78,7 @@ pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
 /// paging queue. `false` where that was refused: the caller lets it go and
 /// creates it resident, as before.
 pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool {
+    let _stage = crate::critical::stage(crate::critical::Stage::Residency);
     let Ok(pageable) = resource.cast::<ID3D12Pageable>() else {
         return false;
     };
@@ -193,6 +195,7 @@ fn gate(queue: &ID3D12CommandQueue) {
 /// read it: waits (on this thread) until the resource is resident, if its
 /// residency is still pending.
 pub(crate) fn settle(resource: &ID3D12Resource) {
+    let _stage = crate::critical::stage(crate::critical::Stage::Residency);
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -209,7 +212,9 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     if let Some((fence, value)) = wait {
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);
         let _zone = larp_tracy::zone!("residency: a view waits for its texture");
+        let start = std::time::Instant::now();
         wait_for(&fence, value);
+        crate::host::note_hitch_us(crate::host::HITCH_RESIDENCY, start.elapsed().as_micros() as u64);
     }
 }
 

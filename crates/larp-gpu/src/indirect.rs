@@ -361,6 +361,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 "#;
 
 struct Clamp {
+    graph: Option<crate::work_graph::Graph>,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
 }
@@ -446,7 +447,7 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
             },
             ..Default::default()
         })?;
-        Ok(Clamp { root, pso })
+        Ok(Clamp { graph: crate::work_graph::Graph::rect(&root), root, pso })
     }
 }
 
@@ -673,11 +674,11 @@ pub(crate) enum Bound {
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
-    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
+    "2dc364df5d3278b8", // FinalGather_0_1_1_0: 259,200 at 2160p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
-    "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
+    "940c2635dc1312f4", // FinalGather_1_1_1_0: 259,200 at 2160p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
     "cad2edef5ecea3ba", // Transmission: 129,600 at 2160p
@@ -900,7 +901,7 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
-    let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
+    let recorded = record_clamp_at(c, &list.list, Some(list), (dst, at), budget, src, count, spec, how);
     if recorded {
         list.note_gpu_work();
         crate::barriers::clamp_after(list, dst);
@@ -917,6 +918,7 @@ fn clamp_into_at(
 fn record_clamp_at(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    host_list: Option<&HostList>,
     (dst, dst_at): (&ID3D12Resource, u64),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -968,6 +970,25 @@ fn record_clamp_at(
         None => (src_gpu, 0u32, 0u32),
     };
     let constants = [kind, stride, records, args_offset, has_count | how, count_offset];
+    // The classifier reads a real GPU count. With no count, t1 aliases t0
+    // and the original expansion (which ignores it) is required.
+    if matches!(how, RECT_EXPAND_DRAW | RECT_EXPAND_INDEXED)
+        && has_count == 1 && (1..=65535 * 64).contains(&records)
+        && let Some(list) = host_list
+        && c.graph.as_ref().is_some_and(|graph| graph.classify(list, || {
+            // SAFETY: same root and validated addresses as record_passes.
+            unsafe {
+                l.SetComputeRootSignature(&c.root);
+                l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, src_gpu);
+                l.SetComputeRootShaderResourceView(2, count_gpu);
+                l.SetComputeRootUnorderedAccessView(3, dst_gpu);
+                l.SetComputeRootUnorderedAccessView(4, budget);
+            }
+        }))
+    {
+        return true;
+    }
     record_passes(c, l, budget, &[(src_gpu, count_gpu, dst_gpu, constants, records)]);
     true
 }
@@ -1284,6 +1305,7 @@ mod tests {
             assert!(record_clamp_at(
                 &clamp,
                 &list,
+                None,
                 (&dst, 0),
                 budget.GetGPUVirtualAddress(),
                 (&upload, 0),

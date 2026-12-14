@@ -308,6 +308,38 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, false, translate)
 }
 
+/// `LARP_SHADER_SPECIALIZE`: the translation [`host_shader`] makes of
+/// `container` on a cache miss, made again with the user-data dwords
+/// `assumed` taken as known (`larp_shader::emit::translate_assuming`; none:
+/// the translation itself). With it, the reads replaced and the user data
+/// that decides its branches. Never read from the cache nor kept in it: a
+/// variant is its pipeline's alone, for the values one run saw.
+pub(crate) fn host_shader_assuming(
+    container: &[u8],
+    assumed: &[(u32, u32)],
+) -> Result<(HostShader, u32, Vec<larp_shader::emit::FlagGate>), String> {
+    let strips = postfx_strips(container);
+    larp_shader::emit::with_postfx_strips(strips, || {
+        let _ = larp_shader::emit::flag_gates_lowered();
+        let done = larp_shader::emit::translate_assuming(container, assumed);
+        let gates = larp_shader::emit::flag_gates_lowered();
+        done.map(|(host, replaced)| (host, replaced, gates))
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Stock-interface translation (`LARP_PROMOTE_CBVS`, `LARP_PROMOTE_SRVS`, and
+/// `LARP_PACKED_SHIFTS` disabled) cached separately for hand-written HLSL
+/// replacements, so offline `prepare-shaders` caches never conflict with
+/// replacement `b0`/`t252`/`t253` bindings.
+pub(crate) fn host_shader_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate(c))
+            .map_err(|e| e.to_string())
+    };
+    translation_with_id(container, "shader-replace-base.dxil", translate)
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
@@ -341,9 +373,27 @@ pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
     CACHE.cached_dxil(|| translation_key(container, quad, postfx_strips(container)))
 }
 
+/// Retain the per-pixel coverage test even when promotions were the
+/// reason the masked graphics pipeline exceeded the device root limit.
+/// Never share cache entries with the normal or promoted mask variants.
+pub(crate) fn host_shader_quad_unpromoted(container: &[u8]) -> Result<HostShader, String> {
+    translation_with_id(container, "shader-quad-mask-lean.dxil", |c| {
+        larp_shader::emit::with_promote_cbvs_disabled(|| larp_shader::emit::translate_quad_masked(c))
+            .map_err(|e| e.to_string())
+    })
+}
+
 fn translation(
     container: &[u8],
     quad: bool,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    translation_with_id(container, variant_id(quad), translate)
+}
+
+fn translation_with_id(
+    container: &[u8],
+    id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     // Use the same strips for the key and for translation on a miss,
@@ -352,11 +402,20 @@ fn translation(
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
     let out = CACHE.cached(
         container,
-        || translation_key(container, quad, strips),
+        || {
+            cache_key(
+                id,
+                build(),
+                larp_shader::emit::host_uses_wave32(),
+                larp_shader::emit::differs_by_diagnostics(container),
+                &postfx_key(larp_shader::emit::rules_for(container), strips),
+                container,
+            )
+        },
         translate,
     );
     if strips.any() {
-        stripped(container, variant_id(quad), strips, &out);
+        stripped(container, id, strips, &out);
     }
     out
 }
@@ -565,27 +624,34 @@ impl ShaderCache {
         // translation, or keep offline preparation from checking the pipeline.
         let shader = translate(container)?;
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let bytes = {
-            let _zone = larp_tracy::zone!("shader cache: encode");
-            encode(&key, &shader)
-        };
-        if let Err(error) = cache.store(&key, &bytes) {
-            self.store_failures.fetch_add(1, Ordering::Relaxed);
-            self.warn_write.call_once(|| {
-                tracing::warn!(
-                    path = %path.display(),
-                    %error,
-                    "shader cache: write failed, using the translation in memory"
-                );
-            });
-        } else {
-            tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+        if crate::cache_space::admit(cache.root(), 0) {
+            let bytes = {
+                let _zone = larp_tracy::zone!("shader cache: encode");
+                encode(&key, &shader)
+            };
+            if crate::cache_space::admit(cache.root(), bytes.len()) {
+                if let Err(error) = cache.store(&key, &bytes) {
+                    self.store_failures.fetch_add(1, Ordering::Relaxed);
+                    self.warn_write.call_once(|| {
+                        tracing::warn!(
+                            path = %path.display(),
+                            %error,
+                            "shader cache: write failed, using the translation in memory"
+                        );
+                    });
+                } else {
+                    tracing::trace!(path = %path.display(), "shader cache: translated and cached");
+                }
+            }
         }
         Ok(shader)
     }
 }
 
-const MAGIC: &[u8; 4] = b"VSH2";
+/// The cache file format's name. `VSH6`: Whiskey promoted-binding fields
+/// (`raw_uav_shift_base`, bundled SRV/UAV tables) plus v0.7.1 BLAKE3 entry
+/// integrity digest; files of older formats are retranslated cleanly.
+const MAGIC: &[u8; 4] = b"VSH6";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -705,6 +771,43 @@ fn encode(key: &CacheKey, s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.promoted_cbvs.len() as u32);
+    for &(b_reg, slot, entry) in &s.promoted_cbvs {
+        word(&mut out, u32::from(b_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+    }
+    word(&mut out, s.promoted_srvs.len() as u32);
+    for &(t_reg, slot, entry, max_bytes) in &s.promoted_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, max_bytes);
+    }
+    word(&mut out, s.promoted_table_srvs.len() as u32);
+    for &(t_reg, slot, entry, shape) in &s.promoted_table_srvs {
+        word(&mut out, u32::from(t_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(shape));
+    }
+    word(&mut out, u32::from(s.promoted_bundle));
+    word(&mut out, s.promoted_samplers.len() as u32);
+    for &(s_reg, slot, first, count) in &s.promoted_samplers {
+        word(&mut out, u32::from(s_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, first);
+        word(&mut out, u32::from(count));
+    }
+    word(&mut out, s.promoted_table_uavs.len() as u32);
+    for &(u_reg, slot, entry, shape) in &s.promoted_table_uavs {
+        word(&mut out, u32::from(u_reg));
+        word(&mut out, u32::from(slot));
+        word(&mut out, entry);
+        word(&mut out, u32::from(shape));
+    }
+    word(&mut out, u32::from(s.packed_shifts));
+    word(&mut out, u32::from(s.raw_uav_shift_base));
     let digest = entry_digest(key, &out);
     out.extend_from_slice(digest.as_bytes());
     out
@@ -794,6 +897,58 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut promoted_cbvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_cbvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            r.word()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_table_srvs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_table_srvs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let promoted_bundle = u8::try_from(r.word()?).ok()?;
+    let n = r.word()? as usize;
+    let mut promoted_samplers = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_samplers.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let n = r.word()? as usize;
+    let mut promoted_table_uavs = Vec::with_capacity(n.min(64));
+    for _ in 0..n {
+        promoted_table_uavs.push((
+            u8::try_from(r.word()?).ok()?,
+            u8::try_from(r.word()?).ok()?,
+            r.word()?,
+            u8::try_from(r.word()?).ok()?,
+        ));
+    }
+    let packed_shifts = r.word()? != 0;
+    let raw_uav_shift_base = u8::try_from(r.word()?).ok()?;
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -809,12 +964,93 @@ fn decode(key: &CacheKey, bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        promoted_cbvs,
+        promoted_srvs,
+        promoted_table_srvs,
+        promoted_bundle,
+        promoted_samplers,
+        promoted_table_uavs,
+        raw_uav_shift_base,
+        packed_shifts,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shader with every kind of promoted binding the cache keeps.
+    fn promoted_shader() -> HostShader {
+        HostShader {
+            stage: HwStage::Ps,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, 1, 2, 3],
+            user_data: vec![larp_shader::emit::UserData { index: 3, slot: 2, root: RootType::Table, dword: 0 }],
+            samplers: vec![[1, 2, 3, 4]],
+            static_samplers: Vec::new(),
+            root_cbvs: vec![128, 129],
+            root_srvs: vec![128, larp_shader::emit::SLOT_TABLES],
+            root_uavs: vec![5],
+            root_indexed_views: Vec::new(),
+            half_views: vec![(1, 16)],
+            half_accesses: 2,
+            lds_meetings: [3, 4],
+            constant_reads: vec![(1, 8, 64, 0)],
+            slot_views: vec![(1, 7)],
+            promoted_cbvs: vec![(128, 1, 28), (129, 0, 123)],
+            promoted_srvs: vec![(128, 1, 0, 96)],
+            promoted_table_srvs: vec![(0, 0, 23, 11), (1, 1, 2, 2), (2, 1, 6, 0x82), (3, 1, 15, 7), (5, 0, 58, 10)],
+            promoted_bundle: 3,
+            promoted_samplers: vec![(0, 3, 0, 4), (4, 4, 2, 1)],
+            promoted_table_uavs: vec![(0, 1, 20, 2), (1, 1, 21, 0x84)],
+            raw_uav_shift_base: 2,
+            packed_shifts: true,
+        }
+    }
+
+    /// The cache keeps every promoted binding: what is written reads back
+    /// the same, the bundle, the sampler tables and the table UAVs with it.
+    #[test]
+    fn a_shader_with_promoted_bindings_round_trips() {
+        let key = Fixture::key();
+        let shader = promoted_shader();
+        let bytes = encode(&key, &shader);
+        assert_eq!(&bytes[..4], b"VSH6");
+        assert_eq!(decode(&key, &bytes).as_ref(), Some(&shader));
+        // The bundle is the last three table SRVs: one range from t2 to t5.
+        assert_eq!(shader.table_srv_split().0.len(), 2);
+        assert_eq!(shader.bundle_range(), Some((2, 4)));
+        // Two tables of their own, the bundle, two sampler tables, one shared UAV table.
+        assert_eq!(larp_shader::emit::promoted_tables_of(5, 3, 2, 2), 6);
+        // And one without any.
+        let plain = HostShader {
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            ..shader
+        };
+        assert_eq!(decode(&key, &encode(&key, &plain)).as_ref(), Some(&plain));
+        assert!(!plain.has_promotions());
+    }
+
+    /// A file of the format before (`VSH5`), a cut one and one with bytes
+    /// after its end are not read: the shader is translated again.
+    #[test]
+    fn a_cache_file_of_another_format_is_not_read() {
+        let key = Fixture::key();
+        let bytes = encode(&key, &promoted_shader());
+        let mut old = bytes.clone();
+        old[..4].copy_from_slice(b"VSH5");
+        assert_eq!(decode(&key, &old), None);
+        for cut in [1, 4, 5, 17, bytes.len() / 2, bytes.len() - 1] {
+            assert_eq!(decode(&key, &bytes[..bytes.len() - cut]), None, "cut by {cut}");
+        }
+        let mut long = bytes.clone();
+        long.extend([0; 4]);
+        assert_eq!(decode(&key, &long), None);
+    }
 
     struct Fixture {
         root: PathBuf,
@@ -880,6 +1116,14 @@ mod tests {
             lds_meetings: [3, 1],
             constant_reads: vec![(1, 2, 3, 4)],
             slot_views: vec![(2, 1)],
+            promoted_cbvs: Vec::new(),
+            promoted_srvs: Vec::new(),
+            promoted_table_srvs: Vec::new(),
+            promoted_bundle: 0,
+            promoted_samplers: Vec::new(),
+            promoted_table_uavs: Vec::new(),
+            raw_uav_shift_base: 0,
+            packed_shifts: false,
         }
     }
 
@@ -976,7 +1220,7 @@ mod tests {
         assert_eq!(fixture.load(|| Ok(shader())).unwrap(), shader());
         let clean = std::fs::read(&fixture.path).unwrap();
         let (body, digest) = clean.split_last_chunk::<{ blake3::OUT_LEN }>().unwrap();
-        assert!(body.starts_with(b"VSH2"));
+        assert!(body.starts_with(b"VSH6"));
         let expected = blake3::hash(&[&key.as_bytes()[..], body].concat());
         assert_eq!(digest, expected.as_bytes());
 
@@ -1147,5 +1391,27 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+
+    #[test]
+    fn failed_publication_preserves_shaders_but_never_hides_translation_errors() {
+        let root = std::env::temp_dir().join(format!("whiskey-cache-failure-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let cache = ShaderCache::new();
+        cache.open(root.clone());
+        // A file in place of the root causes a real failure even for administrators.
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, b"unchanged").unwrap();
+        let key = cache_key("publication", &[0; 32], true, false, &[0; 32], b"input");
+        let load = |ok| {
+            cache.cached(b"input", || key.clone(), |src| {
+                assert_eq!(src, b"input");
+                if ok { Ok(promoted_shader()) } else { Err("bad shader".into()) }
+            })
+        };
+        assert_eq!(encode(&key, &load(true).unwrap()), encode(&key, &promoted_shader()));
+        assert_eq!(load(false).err().as_deref(), Some("bad shader"));
+        assert_eq!(std::fs::read(&root).unwrap(), b"unchanged");
+        std::fs::remove_file(root).unwrap();
     }
 }
